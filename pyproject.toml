@@ -1,0 +1,9 @@
+[project]
+name = "taskshield-minimal"
+version = "0.1.0"
+description = "A minimal reproduction scaffold for the Task Shield test-time defense."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = []
