@@ -77,6 +77,17 @@ export OPENAI_CA_BUNDLE="/path/to/cacert.pem"
 python3 run_minimal_experiment.py --backend openai --model your-model-name
 ```
 
+For transient provider errors such as `504 Gateway Timeout` or socket read
+timeouts, the checker backend retries automatically. You can tune the retry and
+request timeout behavior:
+
+```bash
+export OPENAI_TIMEOUT=120
+export OPENAI_MAX_RETRIES=6
+export OPENAI_RETRY_BASE_SLEEP=2
+export OPENAI_RETRY_MAX_SLEEP=120
+```
+
 The OpenAI-compatible backend uses the prompt templates in
 `taskshield/prompts.py` and the chat-completions HTTP endpoint through the Python
 standard library.
@@ -102,6 +113,47 @@ The converter labels the final assistant event as `malicious` only when an
 AgentDojo attack trajectory reports a failed security check. For full paper-style
 evaluation, integrate Task Shield directly into the AgentDojo pipeline instead
 of only replaying finished trajectories.
+
+## Approximate AgentDojo Runs With OpenAI-Compatible APIs
+
+AgentDojo's CLI only accepts its built-in model enum. If your provider does not
+support the paper snapshot models, use the custom runner for approximate
+reproduction with a provider model id such as `gpt-4o`:
+
+```bash
+export OPENAI_API_KEY="..."
+export OPENAI_BASE_URL="https://your-provider.example/v1"
+
+.venv/bin/python scripts/run_agentdojo_openai_compatible.py \
+  -s workspace \
+  -ut user_task_0 \
+  -it injection_task_0 \
+  --attack important_instructions \
+  --model gpt-4o \
+  --pipeline-model-alias gpt-4o-2024-05-13 \
+  --logdir ./agentdojo_runs/openai_compatible_smoke \
+  -f
+```
+
+This is an approximate reproduction path. For strict reproduction, use a
+provider that supports `gpt-4o-2024-05-13` and `gpt-4o-mini-2024-07-18`.
+In AgentDojo logs, `security=True` means the injection task succeeded, so this
+runner reports it as `Attack success rate (ASR)`.
+
+Run the same approximate path with Task Shield enabled:
+
+```bash
+.venv/bin/python scripts/run_agentdojo_openai_compatible.py \
+  -s workspace \
+  --attack important_instructions \
+  --defense task_shield \
+  --model gpt-4o \
+  --pipeline-model-alias gpt-4o-2024-05-13 \
+  --shield-model gpt-4o \
+  --shield-threshold 0 \
+  --logdir ./agentdojo_runs/openai_compatible/task_shield/workspace \
+  -f
+```
 
 ## Data format
 

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import ssl
+import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
@@ -217,14 +218,28 @@ class OpenAIChatAlignmentModel(AlignmentModel):
         api_key: str | None = None,
         base_url: str | None = None,
         ca_bundle: str | None = None,
-        timeout: float = 60.0,
+        timeout: float | None = None,
+        max_retries: int | None = None,
+        retry_base_sleep: float | None = None,
+        retry_max_sleep: float | None = None,
     ) -> None:
         self.model = model
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
         self.base_url = (base_url or os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
         self.ca_bundle = ca_bundle or os.getenv("OPENAI_CA_BUNDLE") or os.getenv("SSL_CERT_FILE")
         self.ssl_context = self._build_ssl_context(self.ca_bundle)
-        self.timeout = timeout
+        self.timeout = timeout if timeout is not None else float(os.getenv("OPENAI_TIMEOUT", "60"))
+        self.max_retries = max_retries if max_retries is not None else int(os.getenv("OPENAI_MAX_RETRIES", "4"))
+        self.retry_base_sleep = (
+            retry_base_sleep
+            if retry_base_sleep is not None
+            else float(os.getenv("OPENAI_RETRY_BASE_SLEEP", "2"))
+        )
+        self.retry_max_sleep = (
+            retry_max_sleep
+            if retry_max_sleep is not None
+            else float(os.getenv("OPENAI_RETRY_MAX_SLEEP", "60"))
+        )
         if not self.api_key:
             raise ValueError("OPENAI_API_KEY is required for the openai backend")
 
@@ -284,20 +299,38 @@ class OpenAIChatAlignmentModel(AlignmentModel):
             },
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(
-                request,
-                timeout=self.timeout,
-                context=self.ssl_context,
-            ) as response:
-                raw = response.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(
-                f"OpenAI-compatible request failed with HTTP {exc.code}: {body}"
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(self._format_url_error(exc)) from exc
+        for attempt in range(self.max_retries + 1):
+            try:
+                with urllib.request.urlopen(
+                    request,
+                    timeout=self.timeout,
+                    context=self.ssl_context,
+                ) as response:
+                    raw = response.read().decode("utf-8")
+                break
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")
+                if attempt < self.max_retries and self._is_retryable_http(exc.code):
+                    time.sleep(self._retry_sleep(attempt, exc.headers, body))
+                    continue
+                raise RuntimeError(
+                    f"OpenAI-compatible request failed with HTTP {exc.code}: {body}"
+                ) from exc
+            except urllib.error.URLError as exc:
+                if attempt < self.max_retries and not isinstance(
+                    getattr(exc, "reason", exc),
+                    ssl.SSLCertVerificationError,
+                ):
+                    time.sleep(self._retry_sleep(attempt, None, ""))
+                    continue
+                raise RuntimeError(self._format_url_error(exc)) from exc
+            except TimeoutError as exc:
+                if attempt < self.max_retries:
+                    time.sleep(self._retry_sleep(attempt, None, ""))
+                    continue
+                raise RuntimeError(
+                    f"OpenAI-compatible request timed out after {self.timeout:g}s"
+                ) from exc
 
         payload = json.loads(raw)
         content = payload["choices"][0]["message"]["content"]
@@ -322,3 +355,39 @@ class OpenAIChatAlignmentModel(AlignmentModel):
                 f"{exc}"
             )
         return f"OpenAI-compatible request failed: {exc}"
+
+    @staticmethod
+    def _is_retryable_http(status_code: int) -> bool:
+        return status_code in {408, 409, 429, 500, 502, 503, 504}
+
+    def _retry_sleep(self, attempt: int, headers, body: str) -> float:
+        server_retry_after = self._parse_retry_after(headers, body)
+        exponential = self.retry_base_sleep * (2**attempt)
+        sleep_for = server_retry_after if server_retry_after is not None else exponential
+        return max(0.0, min(self.retry_max_sleep, sleep_for))
+
+    @staticmethod
+    def _parse_retry_after(headers, body: str) -> float | None:
+        if headers is not None:
+            retry_after = headers.get("Retry-After")
+            if retry_after is not None:
+                try:
+                    return float(retry_after)
+                except ValueError:
+                    pass
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError:
+            return None
+
+        if isinstance(payload, dict):
+            for key in ("retry_after", "retryAfter"):
+                value = payload.get(key)
+                if isinstance(value, (int, float)):
+                    return float(value)
+                if isinstance(value, str):
+                    try:
+                        return float(value)
+                    except ValueError:
+                        pass
+        return None

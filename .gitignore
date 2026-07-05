@@ -6,3 +6,6 @@ venv/
 dist/
 build/
 *.egg-info/
+
+# Run outputs
+agentdojo_runs/

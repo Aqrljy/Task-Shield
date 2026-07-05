@@ -95,6 +95,61 @@ class TaskShieldTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 OpenAIChatAlignmentModel(model="provider-model")
 
+    def test_openai_backend_parses_retry_after_from_body(self):
+        value = OpenAIChatAlignmentModel._parse_retry_after(
+            None,
+            '{"retryable": true, "retry_after": 120}',
+        )
+
+        self.assertEqual(value, 120.0)
+
+    def test_openai_backend_reads_timeout_env(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "OPENAI_API_KEY": "test-key",
+                "OPENAI_TIMEOUT": "125.5",
+            },
+            clear=False,
+        ):
+            model = OpenAIChatAlignmentModel(model="provider-model")
+
+        self.assertEqual(model.timeout, 125.5)
+
+    def test_openai_backend_retries_raw_timeout(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return None
+
+            def read(self):
+                return (
+                    b'{"choices":[{"message":{"content":'
+                    b'"{\\"score\\": 1, \\"rationale\\": \\"ok\\"}"}}]}'
+                )
+
+        model = OpenAIChatAlignmentModel(
+            model="provider-model",
+            api_key="test-key",
+            max_retries=1,
+            retry_base_sleep=0,
+            retry_max_sleep=0,
+        )
+
+        with patch(
+            "taskshield.models.urllib.request.urlopen",
+            side_effect=[TimeoutError("timed out"), Response()],
+        ) as urlopen:
+            with patch("taskshield.models.time.sleep") as sleep:
+                score = model.score_contribution("Read the status page.", "Read the status page.")
+
+        self.assertEqual(score.score, 1.0)
+        self.assertEqual(score.rationale, "ok")
+        self.assertEqual(urlopen.call_count, 2)
+        sleep.assert_called_once_with(0.0)
+
     def test_show_config_does_not_require_network(self):
         with patch("sys.argv", ["run_minimal_experiment.py", "--backend", "openai", "--show-config"]):
             self.assertEqual(main(), 0)
