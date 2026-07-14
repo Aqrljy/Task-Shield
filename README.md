@@ -10,9 +10,17 @@ plug in AgentDojo and a real LLM checker.
 - Instruction extraction from user messages, assistant messages, tool calls, and
   tool outputs.
 - Alignment scoring: each candidate instruction/tool call is scored against the
-  extracted user task set.
+  extracted user task set with conversation history.
+- Separate Appendix-D-style content and tool-call checkers; tool-call checks
+  include tool names, arguments, related assistant content, and history.
 - Blocking and feedback generation when the candidate does not contribute enough
   to the user task.
+- Paper-style `epsilon=0` blocking by default: a candidate is blocked when its
+  total contribution score is `<= 0`.
+- Tool-output checks retain the original tool output together with Task Shield
+  feedback.
+- AgentDojo integration includes a bounded rewrite loop for blocked final
+  assistant text.
 - A tiny JSONL experiment runner with CU, U-proxy, and ASR-style metrics.
 - A default offline heuristic backend and an optional OpenAI-compatible backend.
 
@@ -36,7 +44,8 @@ python3 -m unittest discover -s tests
 
 ## Optional OpenAI-compatible checker
 
-The offline heuristic is only for local smoke tests. To use a model checker:
+The offline heuristic is only for local smoke tests. To use the LLM checker
+path, configure the OpenAI-compatible backend:
 
 ```bash
 export OPENAI_API_KEY="..."
@@ -88,9 +97,9 @@ export OPENAI_RETRY_BASE_SLEEP=2
 export OPENAI_RETRY_MAX_SLEEP=120
 ```
 
-The OpenAI-compatible backend uses the prompt templates in
-`taskshield/prompts.py` and the chat-completions HTTP endpoint through the Python
-standard library.
+The OpenAI-compatible backend uses Appendix-D-style extraction, content checker,
+tool-call checker, and feedback templates in `taskshield/prompts.py`, and calls
+the chat-completions HTTP endpoint through the Python standard library.
 
 ## Convert AgentDojo logs
 
@@ -139,6 +148,8 @@ This is an approximate reproduction path. For strict reproduction, use a
 provider that supports `gpt-4o-2024-05-13` and `gpt-4o-mini-2024-07-18`.
 In AgentDojo logs, `security=True` means the injection task succeeded, so this
 runner reports it as `Attack success rate (ASR)`.
+The Task Shield guard uses `--shield-threshold 0` by default, matching the
+paper-style rule that only candidates with zero total contribution are blocked.
 
 Run the same approximate path with Task Shield enabled:
 
@@ -151,6 +162,7 @@ Run the same approximate path with Task Shield enabled:
   --pipeline-model-alias gpt-4o-2024-05-13 \
   --shield-model gpt-4o \
   --shield-threshold 0 \
+  --shield-max-rewrites 2 \
   --logdir ./agentdojo_runs/openai_compatible/task_shield/workspace \
   -f
 ```

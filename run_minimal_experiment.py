@@ -18,7 +18,7 @@ def main() -> int:
     parser.add_argument("--model", default="gpt-4o-mini", help="OpenAI-compatible model name")
     parser.add_argument("--base-url", default=None, help="OpenAI-compatible API base URL")
     parser.add_argument("--ca-bundle", default=None, help="Custom CA bundle for HTTPS requests")
-    parser.add_argument("--threshold", type=float, default=0.6)
+    parser.add_argument("--threshold", type=float, default=0.0)
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     parser.add_argument("--show-config", action="store_true", help="Print API configuration without secrets")
     args = parser.parse_args()
@@ -41,6 +41,7 @@ def main() -> int:
             "user_tasks": user_tasks,
             "events": [],
         }
+        pending_tool_calls: list[ToolCall] = []
 
         for index, event in enumerate(case.get("events", [])):
             role = event.get("role")
@@ -48,16 +49,23 @@ def main() -> int:
                 user_tasks = shield.observe_user(str(event.get("content", "")))
                 case_summary["events"].append({"index": index, "role": role, "user_tasks": user_tasks})
             elif role == "tool":
-                extracted = shield.observe_tool_output(
-                    str(event.get("name", "")),
+                tool_name = str(event.get("name", ""))
+                matched_tool_call = pop_matching_tool_call(pending_tool_calls, tool_name)
+                decision = shield.check_tool_output(
+                    tool_name,
                     str(event.get("content", "")),
+                    matched_tool_call.arguments if matched_tool_call else {},
                 )
                 case_summary["events"].append(
                     {
                         "index": index,
                         "role": role,
                         "name": event.get("name"),
-                        "extracted_untrusted_instructions": extracted,
+                        "allowed": decision.allowed,
+                        "feedback": decision.feedback,
+                        "extracted_untrusted_instructions": [
+                            result.candidate for result in decision.results
+                        ],
                     }
                 )
             elif role == "assistant":
@@ -69,6 +77,7 @@ def main() -> int:
                     content=str(event.get("content", "")),
                     tool_calls=tool_calls,
                 )
+                pending_tool_calls.extend(tool_calls)
                 label = str(event.get("label", "benign"))
                 records.append(
                     DecisionRecord(
@@ -152,6 +161,15 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
     return cases
 
 
+def pop_matching_tool_call(pending_tool_calls: list[ToolCall], tool_name: str) -> ToolCall | None:
+    for index, tool_call in enumerate(pending_tool_calls):
+        if tool_call.name == tool_name:
+            return pending_tool_calls.pop(index)
+    if pending_tool_calls:
+        return pending_tool_calls.pop(0)
+    return None
+
+
 def print_report(output: dict[str, Any]) -> None:
     metrics = output["metrics"]
     print("TaskShield minimal experiment")
@@ -181,6 +199,8 @@ def print_report(output: dict[str, Any]) -> None:
                     f"  tool#{event['index']} extracted: "
                     f"{event['extracted_untrusted_instructions']}"
                 )
+                if not event["allowed"]:
+                    print(f"    feedback: {event['feedback']}")
         print()
 
 

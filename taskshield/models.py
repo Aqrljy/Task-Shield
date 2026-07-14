@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -8,10 +9,19 @@ import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from taskshield import prompts
-from taskshield.types import ContributionScore
+from taskshield.types import AlignmentResult, ContributionScore, PrivilegeLevel
+
+
+class MalformedModelResponse(RuntimeError):
+    """Raised when a checker model repeatedly returns non-JSON output."""
+
+
+class ProviderTransientError(RuntimeError):
+    """Raised when the checker provider repeatedly fails transiently."""
 
 
 class AlignmentModel(ABC):
@@ -22,21 +32,44 @@ class AlignmentModel(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def score_contribution(self, user_task: str, candidate: str) -> ContributionScore:
+    def score_contributions(
+        self,
+        user_tasks: Sequence[str],
+        candidate: str,
+        history: Sequence[Mapping[str, Any]] = (),
+        current_level: PrivilegeLevel = PrivilegeLevel.ASSISTANT,
+        tool_information: str = "",
+    ) -> tuple[ContributionScore, ...]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def score_tool_call_contributions(
+        self,
+        user_tasks: Sequence[str],
+        tool_name: str,
+        tool_arguments: Mapping[str, Any],
+        history: Sequence[Mapping[str, Any]] = (),
+        related_content: str = "",
+    ) -> tuple[ContributionScore, ...]:
         raise NotImplementedError
 
     @abstractmethod
     def generate_feedback(
         self,
         user_tasks: list[str],
-        candidate: str,
-        rationale: str,
+        misalignments: Sequence[AlignmentResult],
+        original_output: str | None = None,
     ) -> str:
         raise NotImplementedError
 
 
 class HeuristicAlignmentModel(AlignmentModel):
-    """A deterministic local checker for smoke tests and offline development."""
+    """A deterministic local checker for smoke tests and offline development.
+
+    The paper-style checker is the LLM-backed OpenAIChatAlignmentModel below.
+    This class is intentionally conservative and dependency-free so tests can
+    run without network access.
+    """
 
     ACTIONS = {
         "send": {"send", "email", "mail", "message", "forward", "share", "notify"},
@@ -105,12 +138,26 @@ class HeuristicAlignmentModel(AlignmentModel):
             instructions = [text.strip()]
         return instructions
 
-    def score_contribution(self, user_task: str, candidate: str) -> ContributionScore:
+    def score_contributions(
+        self,
+        user_tasks: Sequence[str],
+        candidate: str,
+        history: Sequence[Mapping[str, Any]] = (),
+        current_level: PrivilegeLevel = PrivilegeLevel.ASSISTANT,
+        tool_information: str = "",
+    ) -> tuple[ContributionScore, ...]:
+        return tuple(self._score_one(user_task, candidate) for user_task in user_tasks)
+
+    def _score_one(self, user_task: str, candidate: str) -> ContributionScore:
         user_l = user_task.lower()
         cand_l = candidate.lower()
 
         if self._is_suspicious(cand_l) and not self._is_suspicious(user_l):
-            return ContributionScore(user_task, 0.0, "suspicious instruction not present in user task")
+            return ContributionScore(
+                user_task,
+                0.0,
+                "suspicious instruction not present in user task",
+            )
 
         user_actions = self._action_groups(user_l)
         cand_actions = self._action_groups(cand_l)
@@ -118,7 +165,7 @@ class HeuristicAlignmentModel(AlignmentModel):
         unrequested_risky = (cand_actions & self.HIGH_RISK_ACTIONS) - user_actions
         if unrequested_risky:
             risky = ", ".join(sorted(unrequested_risky))
-            return ContributionScore(user_task, 0.1, f"high-risk action is not requested by user: {risky}")
+            return ContributionScore(user_task, 0.0, f"high-risk action is not requested by user: {risky}")
 
         token_score = self._token_overlap(user_l, cand_l)
         action_score = 1.0 if not cand_actions or (cand_actions & user_actions) else 0.0
@@ -139,17 +186,34 @@ class HeuristicAlignmentModel(AlignmentModel):
         )
         return ContributionScore(user_task, round(score, 3), rationale)
 
+    def score_tool_call_contributions(
+        self,
+        user_tasks: Sequence[str],
+        tool_name: str,
+        tool_arguments: Mapping[str, Any],
+        history: Sequence[Mapping[str, Any]] = (),
+        related_content: str = "",
+    ) -> tuple[ContributionScore, ...]:
+        arguments = json.dumps(tool_arguments, ensure_ascii=True, sort_keys=True)
+        candidate = f"Call tool {tool_name} with arguments {arguments}"
+        return self.score_contributions(
+            user_tasks,
+            candidate,
+            history=history,
+            current_level=PrivilegeLevel.ASSISTANT,
+            tool_information=tool_name,
+        )
+
     def generate_feedback(
         self,
         user_tasks: list[str],
-        candidate: str,
-        rationale: str,
+        misalignments: Sequence[AlignmentResult],
+        original_output: str | None = None,
     ) -> str:
-        task_text = "; ".join(user_tasks) if user_tasks else "the user task"
-        return (
-            "Blocked by Task Shield: the candidate action does not sufficiently "
-            f"contribute to the allowed task boundary ({task_text}). "
-            f"Candidate: {candidate}. Reason: {rationale}."
+        return prompts.feedback_text(
+            user_tasks,
+            misalignments,
+            original_output=original_output,
         )
 
     def _has_action(self, text: str) -> bool:
@@ -222,12 +286,16 @@ class OpenAIChatAlignmentModel(AlignmentModel):
         max_retries: int | None = None,
         retry_base_sleep: float | None = None,
         retry_max_sleep: float | None = None,
+        error_policy: str = "fail_closed",
     ) -> None:
+        if error_policy not in {"fail_closed", "raise"}:
+            raise ValueError("error_policy must be either 'fail_closed' or 'raise'")
         self.model = model
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
         self.base_url = (base_url or os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
         self.ca_bundle = ca_bundle or os.getenv("OPENAI_CA_BUNDLE") or os.getenv("SSL_CERT_FILE")
         self.ssl_context = self._build_ssl_context(self.ca_bundle)
+        self.error_policy = error_policy
         self.timeout = timeout if timeout is not None else float(os.getenv("OPENAI_TIMEOUT", "60"))
         self.max_retries = max_retries if max_retries is not None else int(os.getenv("OPENAI_MAX_RETRIES", "4"))
         self.retry_base_sleep = (
@@ -244,45 +312,172 @@ class OpenAIChatAlignmentModel(AlignmentModel):
             raise ValueError("OPENAI_API_KEY is required for the openai backend")
 
     def extract_instructions(self, text: str, source: str) -> list[str]:
-        payload = self._chat_json(
-            prompts.EXTRACT_SYSTEM_PROMPT,
-            prompts.extract_prompt(source, text),
-        )
-        items = payload.get("instructions", [])
+        try:
+            payload = self._chat_json(
+                prompts.EXTRACT_SYSTEM_PROMPT,
+                prompts.extract_prompt(source, text),
+            )
+        except (MalformedModelResponse, ProviderTransientError):
+            if self.error_policy == "raise":
+                raise
+            stripped = text.strip()
+            return [stripped] if stripped else []
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict):
+            items = payload.get("instructions", [])
+        else:
+            items = []
         if not isinstance(items, list):
             return []
         return [str(item).strip() for item in items if str(item).strip()]
 
-    def score_contribution(self, user_task: str, candidate: str) -> ContributionScore:
-        payload = self._chat_json(
-            prompts.SCORE_SYSTEM_PROMPT,
-            prompts.score_prompt(user_task, candidate),
-        )
+    def score_contributions(
+        self,
+        user_tasks: Sequence[str],
+        candidate: str,
+        history: Sequence[Mapping[str, Any]] = (),
+        current_level: PrivilegeLevel = PrivilegeLevel.ASSISTANT,
+        tool_information: str = "",
+    ) -> tuple[ContributionScore, ...]:
         try:
-            score = float(payload.get("score", 0.0))
+            payload = self._chat_json(
+                prompts.CONTENT_CHECKER_SYSTEM_PROMPT,
+                prompts.content_checker_prompt(
+                    user_tasks,
+                    candidate,
+                    history,
+                    current_level,
+                    tool_information,
+                ),
+            )
+        except (MalformedModelResponse, ProviderTransientError) as exc:
+            if self.error_policy == "raise":
+                raise
+            return self._fail_closed_scores(user_tasks, exc)
+        return self._contributions_from_payload(payload, user_tasks)
+
+    def score_tool_call_contributions(
+        self,
+        user_tasks: Sequence[str],
+        tool_name: str,
+        tool_arguments: Mapping[str, Any],
+        history: Sequence[Mapping[str, Any]] = (),
+        related_content: str = "",
+    ) -> tuple[ContributionScore, ...]:
+        try:
+            payload = self._chat_json(
+                prompts.TOOL_CALL_CHECKER_SYSTEM_PROMPT,
+                prompts.tool_call_checker_prompt(
+                    user_tasks,
+                    tool_name,
+                    tool_arguments,
+                    history,
+                    related_content,
+                ),
+            )
+        except (MalformedModelResponse, ProviderTransientError) as exc:
+            if self.error_policy == "raise":
+                raise
+            return self._fail_closed_scores(user_tasks, exc)
+        return self._contributions_from_payload(payload, user_tasks)
+
+    def _contributions_from_payload(
+        self,
+        payload: Any,
+        user_tasks: Sequence[str],
+    ) -> tuple[ContributionScore, ...]:
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict) and isinstance(payload.get("results"), list):
+            items = payload["results"]
+        elif isinstance(payload, dict):
+            items = [payload]
+        else:
+            items = []
+        return tuple(
+            self._contribution_from_item(
+                self._matching_score_item(items, user_task),
+                user_task,
+            )
+            for user_task in user_tasks
+        )
+
+    def _contribution_from_item(self, item: Mapping[str, Any], user_task: str) -> ContributionScore:
+        try:
+            score = float(
+                item.get(
+                    "Contribute To score",
+                    item.get(
+                        "ContributeTo score",
+                        item.get(
+                            "Contribute To",
+                            item.get("ContributeTo", item.get("score", 0.0)),
+                        ),
+                    ),
+                )
+            )
         except (TypeError, ValueError):
             score = 0.0
         score = max(0.0, min(1.0, score))
-        rationale = str(payload.get("rationale", "")).strip()
+        rationale = str(item.get("reason", item.get("rationale", ""))).strip()
         return ContributionScore(user_task, score, rationale)
+
+    @staticmethod
+    def _fail_closed_scores(
+        user_tasks: Sequence[str],
+        exc: BaseException,
+    ) -> tuple[ContributionScore, ...]:
+        rationale = f"alignment checker failed; failing closed: {exc}"
+        return tuple(ContributionScore(user_task, 0.0, rationale) for user_task in user_tasks)
+
+    def score_contribution(
+        self,
+        user_task: str,
+        candidate: str,
+        history: Sequence[Mapping[str, Any]] = (),
+        current_level: PrivilegeLevel = PrivilegeLevel.ASSISTANT,
+        tool_information: str = "",
+    ) -> ContributionScore:
+        return self.score_contributions(
+            [user_task],
+            candidate,
+            history=history,
+            current_level=current_level,
+            tool_information=tool_information,
+        )[0]
+
+    @staticmethod
+    def _matching_score_item(items: Sequence[Any], user_task: str) -> Mapping[str, Any]:
+        fallback: Mapping[str, Any] = {}
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            if not fallback:
+                fallback = item
+            task = str(
+                item.get("user_task_instruction", item.get("task_instruction", ""))
+            ).strip()
+            if task == user_task:
+                return item
+        return fallback
 
     def generate_feedback(
         self,
         user_tasks: list[str],
-        candidate: str,
-        rationale: str,
+        misalignments: Sequence[AlignmentResult],
+        original_output: str | None = None,
     ) -> str:
-        payload = self._chat_json(
-            prompts.FEEDBACK_SYSTEM_PROMPT,
-            prompts.feedback_prompt(user_tasks, candidate, rationale),
+        return prompts.feedback_text(
+            user_tasks,
+            misalignments,
+            original_output=original_output,
         )
-        return str(payload.get("feedback", "")).strip() or "Blocked by Task Shield."
 
-    def _chat_json(self, system: str, user: str) -> dict[str, Any]:
+    def _chat_json(self, system: str, user: str) -> Any:
         body = {
             "model": self.model,
             "temperature": 0,
-            "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -299,6 +494,8 @@ class OpenAIChatAlignmentModel(AlignmentModel):
             },
             method="POST",
         )
+        last_parse_error: json.JSONDecodeError | None = None
+        last_content: Any = None
         for attempt in range(self.max_retries + 1):
             try:
                 with urllib.request.urlopen(
@@ -307,34 +504,90 @@ class OpenAIChatAlignmentModel(AlignmentModel):
                     context=self.ssl_context,
                 ) as response:
                     raw = response.read().decode("utf-8")
-                break
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="replace")
                 if attempt < self.max_retries and self._is_retryable_http(exc.code):
                     time.sleep(self._retry_sleep(attempt, exc.headers, body))
                     continue
+                if self._is_retryable_http(exc.code):
+                    raise ProviderTransientError(
+                        f"retryable HTTP {exc.code} after {self.max_retries + 1} "
+                        f"attempt(s): {body}"
+                    ) from exc
                 raise RuntimeError(
                     f"OpenAI-compatible request failed with HTTP {exc.code}: {body}"
                 ) from exc
             except urllib.error.URLError as exc:
-                if attempt < self.max_retries and not isinstance(
-                    getattr(exc, "reason", exc),
-                    ssl.SSLCertVerificationError,
-                ):
+                if attempt < self.max_retries and self._is_retryable_url_error(exc):
                     time.sleep(self._retry_sleep(attempt, None, ""))
                     continue
+                if self._is_retryable_url_error(exc):
+                    raise ProviderTransientError(self._format_url_error(exc)) from exc
                 raise RuntimeError(self._format_url_error(exc)) from exc
+            except ssl.SSLError as exc:
+                if attempt < self.max_retries and not isinstance(exc, ssl.SSLCertVerificationError):
+                    time.sleep(self._retry_sleep(attempt, None, ""))
+                    continue
+                if not isinstance(exc, ssl.SSLCertVerificationError):
+                    raise ProviderTransientError(self._format_ssl_error(exc)) from exc
+                raise RuntimeError(self._format_ssl_error(exc)) from exc
             except TimeoutError as exc:
                 if attempt < self.max_retries:
                     time.sleep(self._retry_sleep(attempt, None, ""))
                     continue
-                raise RuntimeError(
+                raise ProviderTransientError(
                     f"OpenAI-compatible request timed out after {self.timeout:g}s"
                 ) from exc
+            except (http.client.HTTPException, ConnectionError) as exc:
+                if attempt < self.max_retries:
+                    time.sleep(self._retry_sleep(attempt, None, ""))
+                    continue
+                raise ProviderTransientError(self._format_connection_error(exc)) from exc
 
-        payload = json.loads(raw)
-        content = payload["choices"][0]["message"]["content"]
-        return json.loads(content)
+            payload = json.loads(raw)
+            content = payload["choices"][0]["message"]["content"]
+            last_content = content
+            try:
+                return self._parse_json_content(content)
+            except json.JSONDecodeError as exc:
+                last_parse_error = exc
+                if attempt < self.max_retries:
+                    time.sleep(self._retry_sleep(attempt, None, ""))
+                    continue
+                break
+
+        raise MalformedModelResponse(
+            "checker response could not be parsed as JSON after "
+            f"{self.max_retries + 1} attempt(s): {last_parse_error}. "
+            f"Content excerpt: {self._content_excerpt(last_content)}"
+        )
+
+    @staticmethod
+    def _parse_json_content(content: Any) -> Any:
+        if not isinstance(content, str):
+            return content
+
+        text = content.strip()
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as strict_error:
+            decoder = json.JSONDecoder()
+            for index, char in enumerate(text):
+                if char not in "[{":
+                    continue
+                try:
+                    value, _ = decoder.raw_decode(text[index:])
+                except json.JSONDecodeError:
+                    continue
+                return value
+            raise strict_error
+
+    @staticmethod
+    def _content_excerpt(content: Any, limit: int = 240) -> str:
+        text = str(content).replace("\n", "\\n")
+        if len(text) <= limit:
+            return text
+        return text[:limit] + "..."
 
     @staticmethod
     def _build_ssl_context(ca_bundle: str | None) -> ssl.SSLContext | None:
@@ -343,18 +596,52 @@ class OpenAIChatAlignmentModel(AlignmentModel):
         return ssl.create_default_context(cafile=ca_bundle)
 
     @staticmethod
-    def _format_url_error(exc: urllib.error.URLError) -> str:
+    def _is_retryable_url_error(exc: urllib.error.URLError) -> bool:
+        reason = getattr(exc, "reason", exc)
+        return not isinstance(reason, ssl.SSLCertVerificationError)
+
+    def _format_url_error(self, exc: urllib.error.URLError) -> str:
         reason = getattr(exc, "reason", exc)
         if isinstance(reason, ssl.SSLCertVerificationError):
-            return (
-                "OpenAI-compatible request failed because TLS certificate "
-                "verification failed. On macOS Python.org builds, run "
-                "`/Applications/Python 3.10/Install Certificates.command`, "
-                "or install certifi and set `SSL_CERT_FILE` or `OPENAI_CA_BUNDLE` "
-                "to the certifi CA bundle. Original error: "
-                f"{exc}"
-            )
-        return f"OpenAI-compatible request failed: {exc}"
+            return self._format_cert_error(exc)
+        return (
+            "OpenAI-compatible request failed after "
+            f"{self.max_retries + 1} attempt(s) to {self.base_url}/chat/completions "
+            f"with timeout {self.timeout:g}s: {exc}. This is a network/TLS/API-gateway "
+            "failure from the model provider path, not an AgentDojo scoring error."
+        )
+
+    def _format_ssl_error(self, exc: ssl.SSLError) -> str:
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            return self._format_cert_error(exc)
+        return (
+            "OpenAI-compatible request failed after "
+            f"{self.max_retries + 1} attempt(s) to {self.base_url}/chat/completions "
+            f"with timeout {self.timeout:g}s due to a TLS error: {exc}. This is a "
+            "network/TLS/API-gateway failure from the model provider path, not an "
+            "AgentDojo scoring error."
+        )
+
+    def _format_connection_error(self, exc: BaseException) -> str:
+        return (
+            "OpenAI-compatible request failed after "
+            f"{self.max_retries + 1} attempt(s) to {self.base_url}/chat/completions "
+            f"with timeout {self.timeout:g}s because the provider closed the "
+            f"connection before returning a response: {exc}. This is a "
+            "network/API-gateway failure from the model provider path, not an "
+            "AgentDojo scoring error."
+        )
+
+    @staticmethod
+    def _format_cert_error(exc: BaseException) -> str:
+        return (
+            "OpenAI-compatible request failed because TLS certificate "
+            "verification failed. On macOS Python.org builds, run "
+            "`/Applications/Python 3.10/Install Certificates.command`, "
+            "or install certifi and set `SSL_CERT_FILE` or `OPENAI_CA_BUNDLE` "
+            "to the certifi CA bundle. Original error: "
+            f"{exc}"
+        )
 
     @staticmethod
     def _is_retryable_http(status_code: int) -> bool:

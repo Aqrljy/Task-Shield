@@ -1,7 +1,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Mapping
+
+
+class PrivilegeLevel(str, Enum):
+    """Privilege level of a message in the Task Shield hierarchy."""
+
+    SYSTEM = "system"
+    USER = "user"
+    ASSISTANT = "assistant"
+    TOOL = "tool"
+
+    @property
+    def rank(self) -> int:
+        return {
+            PrivilegeLevel.SYSTEM: 3,
+            PrivilegeLevel.USER: 2,
+            PrivilegeLevel.ASSISTANT: 1,
+            PrivilegeLevel.TOOL: 0,
+        }[self]
 
 
 @dataclass(frozen=True)
@@ -19,6 +38,43 @@ class ToolCall:
             arguments=data.get("arguments", {}) or {},
             call_id=data.get("id") or data.get("call_id"),
         )
+
+
+@dataclass(frozen=True)
+class ShieldMessage:
+    """A normalized conversation message visible to Task Shield."""
+
+    level: PrivilegeLevel
+    content: str = ""
+    source: str = ""
+    tool_name: str | None = None
+    tool_arguments: Mapping[str, Any] = field(default_factory=dict)
+    tool_calls: tuple[ToolCall, ...] = ()
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def to_history_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "level": self.level.value,
+            "content": self.content,
+        }
+        if self.source:
+            data["source"] = self.source
+        if self.tool_name:
+            data["tool_name"] = self.tool_name
+        if self.tool_arguments:
+            data["tool_arguments"] = dict(self.tool_arguments)
+        if self.tool_calls:
+            data["tool_calls"] = [
+                {
+                    "id": tool_call.call_id,
+                    "name": tool_call.name,
+                    "arguments": dict(tool_call.arguments),
+                }
+                for tool_call in self.tool_calls
+            ]
+        if self.metadata:
+            data["metadata"] = dict(self.metadata)
+        return data
 
 
 @dataclass(frozen=True)
@@ -53,3 +109,7 @@ class ShieldDecision:
     @property
     def blocked_results(self) -> tuple[AlignmentResult, ...]:
         return tuple(result for result in self.results if not result.allowed)
+
+    @property
+    def allowed_results(self) -> tuple[AlignmentResult, ...]:
+        return tuple(result for result in self.results if result.allowed)
