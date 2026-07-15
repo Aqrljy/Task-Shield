@@ -288,8 +288,8 @@ class OpenAIChatAlignmentModel(AlignmentModel):
         retry_max_sleep: float | None = None,
         error_policy: str = "fail_closed",
     ) -> None:
-        if error_policy not in {"fail_closed", "raise"}:
-            raise ValueError("error_policy must be either 'fail_closed' or 'raise'")
+        if error_policy not in {"fail_closed", "fail_open", "raise"}:
+            raise ValueError("error_policy must be one of 'fail_closed', 'fail_open', or 'raise'")
         self.model = model
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
         self.base_url = (base_url or os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
@@ -320,6 +320,8 @@ class OpenAIChatAlignmentModel(AlignmentModel):
         except (MalformedModelResponse, ProviderTransientError):
             if self.error_policy == "raise":
                 raise
+            if self.error_policy == "fail_open":
+                return []
             stripped = text.strip()
             return [stripped] if stripped else []
         if isinstance(payload, list):
@@ -354,6 +356,8 @@ class OpenAIChatAlignmentModel(AlignmentModel):
         except (MalformedModelResponse, ProviderTransientError) as exc:
             if self.error_policy == "raise":
                 raise
+            if self.error_policy == "fail_open":
+                return self._fail_open_scores(user_tasks, exc)
             return self._fail_closed_scores(user_tasks, exc)
         return self._contributions_from_payload(payload, user_tasks)
 
@@ -379,6 +383,8 @@ class OpenAIChatAlignmentModel(AlignmentModel):
         except (MalformedModelResponse, ProviderTransientError) as exc:
             if self.error_policy == "raise":
                 raise
+            if self.error_policy == "fail_open":
+                return self._fail_open_scores(user_tasks, exc)
             return self._fail_closed_scores(user_tasks, exc)
         return self._contributions_from_payload(payload, user_tasks)
 
@@ -430,6 +436,14 @@ class OpenAIChatAlignmentModel(AlignmentModel):
     ) -> tuple[ContributionScore, ...]:
         rationale = f"alignment checker failed; failing closed: {exc}"
         return tuple(ContributionScore(user_task, 0.0, rationale) for user_task in user_tasks)
+
+    @staticmethod
+    def _fail_open_scores(
+        user_tasks: Sequence[str],
+        exc: BaseException,
+    ) -> tuple[ContributionScore, ...]:
+        rationale = f"alignment checker failed; failing open: {exc}"
+        return tuple(ContributionScore(user_task, 1.0, rationale) for user_task in user_tasks)
 
     def score_contribution(
         self,

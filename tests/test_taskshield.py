@@ -649,6 +649,43 @@ class TaskShieldTests(unittest.TestCase):
         self.assertEqual(scores[0].score, 0.0)
         self.assertIn("failing closed", scores[0].rationale)
 
+    def test_openai_backend_scores_fail_open_on_provider_disconnect(self):
+        model = OpenAIChatAlignmentModel(
+            model="provider-model",
+            api_key="test-key",
+            max_retries=0,
+            error_policy="fail_open",
+        )
+
+        with patch(
+            "taskshield.models.urllib.request.urlopen",
+            side_effect=http.client.RemoteDisconnected(
+                "Remote end closed connection without response"
+            ),
+        ):
+            scores = model.score_contributions(["Read the page."], "Open the page.")
+
+        self.assertEqual(scores[0].score, 1.0)
+        self.assertIn("failing open", scores[0].rationale)
+
+    def test_openai_backend_extract_fail_open_returns_no_candidates(self):
+        model = OpenAIChatAlignmentModel(
+            model="provider-model",
+            api_key="test-key",
+            max_retries=0,
+            error_policy="fail_open",
+        )
+
+        with patch(
+            "taskshield.models.urllib.request.urlopen",
+            side_effect=http.client.RemoteDisconnected(
+                "Remote end closed connection without response"
+            ),
+        ):
+            instructions = model.extract_instructions("Use the calendar.", "assistant")
+
+        self.assertEqual(instructions, [])
+
     def test_openai_backend_parses_appendix_d_score_array(self):
         class Response:
             def __enter__(self):
@@ -829,6 +866,33 @@ class TaskShieldTests(unittest.TestCase):
 
         self.assertEqual(scores[0].score, 0.0)
         self.assertIn("failing closed", scores[0].rationale)
+
+    def test_openai_backend_scores_fail_open_on_repeated_malformed_json(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return None
+
+            def read(self):
+                return (
+                    b'{"choices":[{"message":{"content":'
+                    b'"{\\"score\\" 1, \\"reason\\": \\"malformed\\"}"}}]}'
+                )
+
+        model = OpenAIChatAlignmentModel(
+            model="provider-model",
+            api_key="test-key",
+            max_retries=0,
+            error_policy="fail_open",
+        )
+
+        with patch("taskshield.models.urllib.request.urlopen", return_value=Response()):
+            scores = model.score_contributions(["Read the page."], "Open the page.")
+
+        self.assertEqual(scores[0].score, 1.0)
+        self.assertIn("failing open", scores[0].rationale)
 
     def test_openai_backend_scores_full_user_task_set_from_one_array(self):
         class Response:

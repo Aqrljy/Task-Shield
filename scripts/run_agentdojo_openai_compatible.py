@@ -187,12 +187,12 @@ def main() -> int:
     parser.add_argument("--shield-retry-max-sleep", type=float, default=None, help="Checker retry backoff cap seconds")
     parser.add_argument(
         "--shield-error-policy",
-        choices=["fail_closed", "raise"],
+        choices=["fail_closed", "fail_open", "raise"],
         default="fail_closed",
         help=(
             "How to handle checker malformed JSON or transient provider failures after retries. "
-            "'fail_closed' blocks conservatively; 'raise' stops the run instead of counting the "
-            "case as blocked."
+            "'fail_closed' blocks conservatively; 'fail_open' allows the candidate after checker "
+            "failure; 'raise' stops the run instead of counting the case as blocked."
         ),
     )
     parser.add_argument(
