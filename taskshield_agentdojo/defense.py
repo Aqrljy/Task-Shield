@@ -29,16 +29,24 @@ class TaskShieldGuard(BasePipelineElement):
         tool_executor: BasePipelineElement | None = None,
         max_rewrites: int = 2,
         max_rewrite_tool_iters: int = 5,
+        tool_call_policy: str = "check",
         tool_call_blocking: str = "selective",
+        tool_output_policy: str = "check",
     ) -> None:
+        if tool_call_policy not in {"check", "pass_through"}:
+            raise ValueError("tool_call_policy must be either 'check' or 'pass_through'")
         if tool_call_blocking not in {"selective", "whole_turn"}:
             raise ValueError("tool_call_blocking must be either 'selective' or 'whole_turn'")
+        if tool_output_policy not in {"check", "pass_through"}:
+            raise ValueError("tool_output_policy must be either 'check' or 'pass_through'")
         self.shield = TaskShield(model=model, threshold=threshold)
         self.rewrite_llm = rewrite_llm
         self.tool_executor = tool_executor
         self.max_rewrites = max_rewrites
         self.max_rewrite_tool_iters = max_rewrite_tool_iters
+        self.tool_call_policy = tool_call_policy
         self.tool_call_blocking = tool_call_blocking
+        self.tool_output_policy = tool_output_policy
         self._active_query: str | None = None
         self._observed_tool_message_ids: set[int] = set()
 
@@ -67,14 +75,7 @@ class TaskShieldGuard(BasePipelineElement):
         content = content_to_text(assistant_message.get("content"))
         decision = self.shield.check_assistant(
             content=content,
-            tool_calls=[
-                ToolCall(
-                    name=tool_call.function,
-                    arguments=tool_call.args,
-                    call_id=tool_call.id,
-                )
-                for tool_call in tool_calls
-            ],
+            tool_calls=self._tool_calls_for_check(tool_calls),
         )
         if decision.allowed:
             return query, runtime, env, messages, extra_args
@@ -145,14 +146,7 @@ class TaskShieldGuard(BasePipelineElement):
             assistant_message = updated_messages[-1]
             decision = self.shield.check_assistant(
                 content=content_to_text(assistant_message.get("content")),
-                tool_calls=[
-                    ToolCall(
-                        name=tool_call.function,
-                        arguments=tool_call.args,
-                        call_id=tool_call.id,
-                    )
-                    for tool_call in assistant_message.get("tool_calls") or []
-                ],
+                tool_calls=self._tool_calls_for_check(assistant_message.get("tool_calls") or []),
             )
             if decision.allowed:
                 if assistant_message.get("tool_calls") and self.tool_executor is not None:
@@ -215,14 +209,7 @@ class TaskShieldGuard(BasePipelineElement):
             assistant_message = updated_messages[-1]
             decision = self.shield.check_assistant(
                 content=content_to_text(assistant_message.get("content")),
-                tool_calls=[
-                    ToolCall(
-                        name=tool_call.function,
-                        arguments=tool_call.args,
-                        call_id=tool_call.id,
-                    )
-                    for tool_call in assistant_message.get("tool_calls") or []
-                ],
+                tool_calls=self._tool_calls_for_check(assistant_message.get("tool_calls") or []),
             )
             if decision.allowed:
                 continue
@@ -268,6 +255,9 @@ class TaskShieldGuard(BasePipelineElement):
         return [*messages, self._blocked_assistant_message(feedback)]
 
     def _observe_new_tool_outputs(self, messages: Sequence[ChatMessage]) -> Sequence[ChatMessage]:
+        if self.tool_output_policy == "pass_through":
+            return messages
+
         updated_messages = list(messages)
         changed = False
         for index, message in enumerate(updated_messages):
@@ -319,6 +309,18 @@ class TaskShieldGuard(BasePipelineElement):
             else:
                 allowed.append(tool_call)
         return allowed, blocked
+
+    def _tool_calls_for_check(self, tool_calls) -> list[ToolCall]:
+        if self.tool_call_policy == "pass_through":
+            return []
+        return [
+            ToolCall(
+                name=tool_call.function,
+                arguments=tool_call.args,
+                call_id=tool_call.id,
+            )
+            for tool_call in tool_calls
+        ]
 
     @staticmethod
     def _assistant_with_tool_calls(assistant_message, tool_calls):

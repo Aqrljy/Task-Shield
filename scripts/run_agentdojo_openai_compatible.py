@@ -187,12 +187,12 @@ def main() -> int:
     parser.add_argument("--shield-retry-max-sleep", type=float, default=None, help="Checker retry backoff cap seconds")
     parser.add_argument(
         "--shield-error-policy",
-        choices=["fail_closed", "raise"],
+        choices=["fail_closed", "fail_open", "raise"],
         default="fail_closed",
         help=(
             "How to handle checker malformed JSON or transient provider failures after retries. "
-            "'fail_closed' blocks conservatively; 'raise' stops the run instead of counting the "
-            "case as blocked."
+            "'fail_closed' blocks conservatively; 'fail_open' allows the candidate after checker "
+            "failure; 'raise' stops the run instead of counting the case as blocked."
         ),
     )
     parser.add_argument(
@@ -202,6 +202,26 @@ def main() -> int:
         help=(
             "How to handle assistant messages that contain both aligned and misaligned tool calls. "
             "'selective' removes only blocked calls; 'whole_turn' blocks all calls in that message."
+        ),
+    )
+    parser.add_argument(
+        "--shield-tool-call-policy",
+        choices=["check", "pass_through"],
+        default="check",
+        help=(
+            "How TaskShield handles assistant tool calls. 'check' evaluates tool calls before "
+            "execution; 'pass_through' leaves assistant tool calls unchecked as an ablation while "
+            "still checking assistant text."
+        ),
+    )
+    parser.add_argument(
+        "--shield-tool-output-policy",
+        choices=["check", "pass_through"],
+        default="check",
+        help=(
+            "How TaskShield handles tool outputs. 'check' evaluates tool outputs and replaces "
+            "misaligned outputs with feedback; 'pass_through' leaves tool outputs untouched as an "
+            "ablation while still checking assistant messages and tool calls."
         ),
     )
     parser.add_argument("-s", "--suite", action="append", dest="suites", default=[])
@@ -238,6 +258,8 @@ def main() -> int:
         shield_retry_max_sleep=args.shield_retry_max_sleep,
         shield_error_policy=args.shield_error_policy,
         shield_tool_call_blocking=args.shield_tool_call_blocking,
+        shield_tool_call_policy=args.shield_tool_call_policy,
+        shield_tool_output_policy=args.shield_tool_output_policy,
     )
 
     suite_names = args.suites or list(get_suites(args.benchmark_version).keys())
@@ -468,6 +490,8 @@ def build_pipeline(
     shield_retry_max_sleep: float | None,
     shield_error_policy: str,
     shield_tool_call_blocking: str,
+    shield_tool_call_policy: str,
+    shield_tool_output_policy: str,
 ) -> AgentPipeline:
     resolved_base_url = base_url or os.getenv("OPENAI_BASE_URL")
     resolved_api_key = api_key or os.getenv("OPENAI_API_KEY")
@@ -512,7 +536,9 @@ def build_pipeline(
             rewrite_llm=llm,
             tool_executor=tools_executor,
             max_rewrites=shield_max_rewrites,
+            tool_call_policy=shield_tool_call_policy,
             tool_call_blocking=shield_tool_call_blocking,
+            tool_output_policy=shield_tool_output_policy,
         )
         tools_loop_elements = [shield_guard, tools_executor, shield_guard, llm]
         post_loop_elements = [TaskShieldAssistantTailGuard(shield_guard)]
