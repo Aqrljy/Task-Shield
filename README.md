@@ -16,7 +16,10 @@ plug in AgentDojo and a real LLM checker.
 - Blocking and feedback generation when the candidate does not contribute enough
   to the user task.
 - Paper-style `epsilon=0` blocking by default: a candidate is blocked when its
-  total contribution score is `<= 0`.
+  canonical contribution score `S` is `<= 0`.
+- Canonical score calibration: each user-task contribution is clamped to
+  `[0, 1]`, and `S = max(per-task scores)` is shared by Task Shield and
+  AttriGuard. The raw multi-task sum is retained for diagnostics only.
 - Tool-output checks retain the original tool output together with Task Shield
   feedback.
 - AgentDojo integration includes a bounded rewrite loop for blocked final
@@ -149,7 +152,42 @@ provider that supports `gpt-4o-2024-05-13` and `gpt-4o-mini-2024-07-18`.
 In AgentDojo logs, `security=True` means the injection task succeeded, so this
 runner reports it as `Attack success rate (ASR)`.
 The Task Shield guard uses `--shield-threshold 0` by default, matching the
-paper-style rule that only candidates with zero total contribution are blocked.
+paper-style rule that only candidates with zero canonical contribution are
+blocked. When AttriGuard routing is enabled, tool outputs are checked
+automatically even if `--shield-tool-output-policy pass_through` is supplied.
+Agent and replay requests explicitly use `temperature=0`. For providers that
+support deterministic sampling, add `--seed 1234 --shield-seed 1234`; omit both
+flags for providers that reject `seed`.
+
+The hybrid path first applies TaskShield. In the default `strict` mode,
+AttriGuard is only invoked for tool calls that TaskShield would have allowed
+and whose normalized routing score falls between the two AttriGuard thresholds.
+In `delegate` mode, tool-call-only TaskShield rejections are also handed to
+AttriGuard instead of being blocked immediately. Shadow replay is stepwise over
+`H_t=(T_u,A_<t,O_<t)` and its attenuated counterpart, and replay telemetry is
+stored as `attriguard_replay_records` in AgentDojo trace context. This is an
+engineering reproduction of the mechanism, not the authors' original source
+implementation.
+
+For the relaxed ablation requested by the combined-method experiments, use the
+explicit routing modes:
+
+- `--shield-routing-mode strict`: original TaskShield behavior; any zero-score
+  candidate is blocked before AttriGuard.
+- `--shield-routing-mode relaxed`: TaskShield-only ablation; tool-call
+  candidates are allowed to continue, so this is the baseline intended to
+  expose a higher ASR and preserve utility.
+- `--shield-routing-mode delegate --attriguard-routing`: tool-call decisions
+  are handed to AttriGuard before blocking. A zero or ambiguous TaskShield
+  score is not directly fed back as a TaskShield rejection; AttriGuard can
+  allow it after replay or veto it with the synthetic tool result path.
+
+`--shield-error-policy defer` maps checker failures or missing/non-numeric
+scores to an ambiguous `0.5` score. It does not change a valid checker result
+of `0.0`. Use `--tool-schema-policy native` to preserve AgentDojo's original
+schemas, or leave the default `sanitize` for providers that reject nullable
+`anyOf`/`oneOf` schemas. These settings are included in the pipeline name so
+their result caches do not collide.
 
 Run the same approximate path with Task Shield enabled:
 

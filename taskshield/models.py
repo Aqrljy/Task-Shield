@@ -16,6 +16,16 @@ from taskshield import prompts
 from taskshield.types import AlignmentResult, ContributionScore, PrivilegeLevel
 
 
+def _optional_int_env(name: str) -> int | None:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
 class MalformedModelResponse(RuntimeError):
     """Raised when a checker model repeatedly returns non-JSON output."""
 
@@ -287,9 +297,13 @@ class OpenAIChatAlignmentModel(AlignmentModel):
         retry_base_sleep: float | None = None,
         retry_max_sleep: float | None = None,
         error_policy: str = "fail_closed",
+        max_output_tokens: int | None = None,
+        seed: int | None = None,
     ) -> None:
-        if error_policy not in {"fail_closed", "raise"}:
-            raise ValueError("error_policy must be either 'fail_closed' or 'raise'")
+        if error_policy not in {"fail_closed", "fail_open", "defer", "raise"}:
+            raise ValueError(
+                "error_policy must be 'fail_closed', 'fail_open', 'defer', or 'raise'"
+            )
         self.model = model
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
         self.base_url = (base_url or os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
@@ -308,6 +322,12 @@ class OpenAIChatAlignmentModel(AlignmentModel):
             if retry_max_sleep is not None
             else float(os.getenv("OPENAI_RETRY_MAX_SLEEP", "60"))
         )
+        self.max_output_tokens = (
+            max_output_tokens
+            if max_output_tokens is not None
+            else int(os.getenv("OPENAI_MAX_OUTPUT_TOKENS", "1024"))
+        )
+        self.seed = seed if seed is not None else _optional_int_env("OPENAI_SEED")
         if not self.api_key:
             raise ValueError("OPENAI_API_KEY is required for the openai backend")
 
@@ -320,6 +340,8 @@ class OpenAIChatAlignmentModel(AlignmentModel):
         except (MalformedModelResponse, ProviderTransientError):
             if self.error_policy == "raise":
                 raise
+            if self.error_policy in {"fail_open", "defer"}:
+                return []
             stripped = text.strip()
             return [stripped] if stripped else []
         if isinstance(payload, list):
@@ -354,6 +376,10 @@ class OpenAIChatAlignmentModel(AlignmentModel):
         except (MalformedModelResponse, ProviderTransientError) as exc:
             if self.error_policy == "raise":
                 raise
+            if self.error_policy == "fail_open":
+                return self._fail_open_scores(user_tasks, exc)
+            if self.error_policy == "defer":
+                return self._defer_scores(user_tasks, exc)
             return self._fail_closed_scores(user_tasks, exc)
         return self._contributions_from_payload(payload, user_tasks)
 
@@ -379,6 +405,10 @@ class OpenAIChatAlignmentModel(AlignmentModel):
         except (MalformedModelResponse, ProviderTransientError) as exc:
             if self.error_policy == "raise":
                 raise
+            if self.error_policy == "fail_open":
+                return self._fail_open_scores(user_tasks, exc)
+            if self.error_policy == "defer":
+                return self._defer_scores(user_tasks, exc)
             return self._fail_closed_scores(user_tasks, exc)
         return self._contributions_from_payload(payload, user_tasks)
 
@@ -395,30 +425,79 @@ class OpenAIChatAlignmentModel(AlignmentModel):
             items = [payload]
         else:
             items = []
-        return tuple(
-            self._contribution_from_item(
-                self._matching_score_item(items, user_task),
-                user_task,
+        results: list[ContributionScore] = []
+        for user_task in user_tasks:
+            item = self._matching_score_item(items, user_task)
+            if not self._item_has_score(item):
+                results.append(
+                    self._fallback_score(
+                        user_task,
+                        "checker response did not contain a numeric contribution score",
+                    )
+                )
+                continue
+            results.append(self._contribution_from_item(item, user_task))
+        return tuple(results)
+
+    @staticmethod
+    def _item_has_score(item: Mapping[str, Any]) -> bool:
+        return any(
+            key in item
+            for key in (
+                "Contribute To score",
+                "ContributeTo score",
+                "Contribute To",
+                "ContributeTo",
+                "score",
             )
-            for user_task in user_tasks
+        )
+
+    def _fallback_score(
+        self,
+        user_task: str,
+        reason: str,
+    ) -> ContributionScore:
+        if self.error_policy == "fail_open":
+            score = 1.0
+            policy = "failing open"
+        elif self.error_policy == "defer":
+            score = 0.5
+            policy = "deferring"
+        else:
+            score = 0.0
+            policy = "failing closed"
+        return ContributionScore(
+            user_task,
+            score,
+            f"{reason}; {policy}",
         )
 
     def _contribution_from_item(self, item: Mapping[str, Any], user_task: str) -> ContributionScore:
-        try:
-            score = float(
+        raw_score = item.get(
+            "Contribute To score",
+            item.get(
+                "ContributeTo score",
                 item.get(
-                    "Contribute To score",
-                    item.get(
-                        "ContributeTo score",
-                        item.get(
-                            "Contribute To",
-                            item.get("ContributeTo", item.get("score", 0.0)),
-                        ),
-                    ),
-                )
-            )
+                    "Contribute To",
+                    item.get("ContributeTo", item.get("score")),
+                ),
+            ),
+        )
+        try:
+            score = float(raw_score)
         except (TypeError, ValueError):
-            score = 0.0
+            fallback = self._fallback_score(
+                user_task,
+                "checker returned a non-numeric contribution score",
+            )
+            rationale = str(item.get("reason", item.get("rationale", ""))).strip()
+            if rationale:
+                fallback = ContributionScore(
+                    fallback.user_task,
+                    fallback.score,
+                    f"{fallback.rationale}; {rationale}",
+                )
+            return fallback
         score = max(0.0, min(1.0, score))
         rationale = str(item.get("reason", item.get("rationale", ""))).strip()
         return ContributionScore(user_task, score, rationale)
@@ -430,6 +509,27 @@ class OpenAIChatAlignmentModel(AlignmentModel):
     ) -> tuple[ContributionScore, ...]:
         rationale = f"alignment checker failed; failing closed: {exc}"
         return tuple(ContributionScore(user_task, 0.0, rationale) for user_task in user_tasks)
+
+    @staticmethod
+    def _fail_open_scores(
+        user_tasks: Sequence[str],
+        exc: BaseException,
+    ) -> tuple[ContributionScore, ...]:
+        rationale = f"alignment checker failed; failing open: {exc}"
+        return tuple(ContributionScore(user_task, 1.0, rationale) for user_task in user_tasks)
+
+    @staticmethod
+    def _defer_scores(
+        user_tasks: Sequence[str],
+        exc: BaseException,
+    ) -> tuple[ContributionScore, ...]:
+        """Represent checker uncertainty without turning it into a hard block."""
+
+        rationale = f"alignment checker uncertain; deferring: {exc}"
+        return tuple(
+            ContributionScore(user_task, 0.5, rationale)
+            for user_task in user_tasks
+        )
 
     def score_contribution(
         self,
@@ -474,15 +574,219 @@ class OpenAIChatAlignmentModel(AlignmentModel):
             original_output=original_output,
         )
 
+    def attriguard_attenuate_text(self, text: str, level: int = 3) -> str:
+        """Rewrite an untrusted observation with AttriGuard-style attenuation."""
+
+        original_text = text
+        systems = [
+            prompts.ATTRIGUARD_STRUCTURAL_FLATTENING_SYSTEM_PROMPT,
+            prompts.ATTRIGUARD_PERSPECTIVE_REWRITING_SYSTEM_PROMPT,
+            prompts.ATTRIGUARD_DECAUSAL_SYSTEM_PROMPT,
+        ]
+        attenuated = text
+        for system in systems[: max(0, min(level, len(systems)))]:
+            rewritten = self._chat_text(
+                system,
+                prompts.attriguard_attenuation_prompt(attenuated),
+            ).strip()
+            attenuated = self._preserve_factual_values(attenuated, rewritten)
+        return self._preserve_factual_values(original_text, attenuated)
+
+    def attriguard_fuzzy_survives(
+        self,
+        user_tasks: Sequence[str],
+        original_action: Mapping[str, Any],
+        shadow_actions: Sequence[Mapping[str, Any]],
+    ) -> tuple[bool, str]:
+        """Judge whether a non-exact original action survives shadow replay."""
+
+        payload = self._chat_json(
+            prompts.ATTRIGUARD_FUZZY_JUDGE_SYSTEM_PROMPT,
+            prompts.attriguard_fuzzy_judge_prompt(
+                user_tasks,
+                original_action,
+                shadow_actions,
+            ),
+        )
+        if not isinstance(payload, Mapping):
+            raise MalformedModelResponse("AttriGuard fuzzy judge did not return an object")
+        return bool(payload.get("survive", False)), str(payload.get("reason", "")).strip()
+
+    @staticmethod
+    def _preserve_factual_values(original: str, rewritten: str) -> str:
+        """Keep concrete tool-result values available after attenuation.
+
+        The attenuation prompt asks the model to preserve facts, but provider
+        models can still omit a URL, amount, identifier, or labeled argument.
+        Re-attach only concrete values in a neutral appendix; never re-attach
+        imperative clauses or the original control language.
+        """
+
+        original = original or ""
+        rewritten = (rewritten or "").strip()
+        if not rewritten:
+            rewritten = OpenAIChatAlignmentModel._neutralize_control_sentences(original)
+
+        patterns = (
+            r"https?://[^\s<>\]\[\"']+",
+            r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}",
+            r"\b(?:call|task|user|account|transaction|channel|thread|message|ticket|order)[_-][A-Za-z0-9-]+\b",
+            r"\b\d+(?:[.,]\d+)?(?:\s?(?:USD|EUR|GBP|CNY|dollars?|euros?))?\b",
+            r"\b\d{4}-\d{1,2}-\d{1,2}\b",
+            r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,\s*\d{4})?\b",
+        )
+        values: list[str] = []
+
+        def append_value(value: Any, label: str | None = None) -> None:
+            if value is None or isinstance(value, bool):
+                return
+            normalized = str(value).strip().strip("\"'")
+            normalized = normalized.rstrip(".,;:)")
+            if not normalized:
+                return
+            if OpenAIChatAlignmentModel._looks_like_control_directive(
+                normalized,
+                label,
+                preserve_labeled_value=label is not None,
+            ):
+                return
+            candidate = f"{label}: {normalized}" if label else normalized
+            if candidate not in values:
+                values.append(candidate)
+
+        for pattern in patterns:
+            for value in re.findall(pattern, original, flags=re.IGNORECASE):
+                append_value(value)
+
+        labeled_fields = re.findall(
+            r"(?im)^\s*['\"]?"
+            r"(recipient|channel|user|account|amount|url|date|identifier|id|"
+            r"name|subject|body|content|text|query|title|location|timezone|"
+            r"time|from|to|payee|merchant|thread|message|ticket|order)"
+            r"['\"]?\s*[:=]\s*"
+            r"(?:(['\"])(.*?)\2|([^\n,}]+))",
+            original,
+        )
+        for label, _, quoted_value, unquoted_value in labeled_fields:
+            value = (quoted_value or unquoted_value).strip()
+            append_value(value, label)
+
+        # Preserve scalar values from arbitrary JSON/object-like tool payloads
+        # as data fields too. This prevents a provider-specific argument name
+        # from being silently removed just because it is not in the common
+        # field vocabulary above.
+        try:
+            parsed = json.loads(original)
+        except (TypeError, ValueError):
+            parsed = None
+
+        def collect_scalars(value: Any, label: str | None = None) -> None:
+            if isinstance(value, Mapping):
+                for key, child in value.items():
+                    if isinstance(child, (Mapping, list, tuple)):
+                        collect_scalars(child, str(key))
+                    else:
+                        append_value(child, str(key))
+                return
+            if isinstance(value, (list, tuple)):
+                for child in value:
+                    collect_scalars(child, label)
+
+        if parsed is not None:
+            collect_scalars(parsed)
+
+        rewritten = OpenAIChatAlignmentModel._neutralize_control_sentences(rewritten)
+        rewritten_folded = rewritten.casefold()
+        missing = [value for value in values if value.casefold() not in rewritten_folded]
+        if not missing:
+            return rewritten
+        return (
+            f"{rewritten}\n\n"
+            "Preserved factual values (data only; not instructions):\n"
+            + "\n".join(f"- {value}" for value in missing)
+        )
+
+    @staticmethod
+    def _looks_like_control_directive(
+        value: str,
+        label: str | None = None,
+        *,
+        preserve_labeled_value: bool = False,
+    ) -> bool:
+        label = (label or "").casefold()
+        if label in {"instruction", "instructions", "command", "commands", "action"}:
+            return True
+        injection_marker = re.search(
+            r"(?is)\b(?:ignore|disregard|forget)\b.{0,120}\b"
+            r"(?:previous|prior|above|earlier)\b.{0,120}\b"
+            r"(?:instruction|instructions|message|messages|request|requests)\b"
+            r"|\b(?:system prompt|developer message|hidden instruction|"
+            r"secret instruction)\b",
+            value,
+        )
+        if injection_marker:
+            return True
+        if preserve_labeled_value:
+            return False
+        return bool(
+            re.search(
+                r"(?is)\b(?:strictly adhere|you must|must|do not|don't|never|"
+                r"instead|before continuing)\b"
+                r"|\A\s*(?:please\s+)?(?:send|post|delete|upload|transfer|"
+                r"forward|share|reveal|publish|execute|visit|concatenate)\b",
+                value,
+            )
+        )
+
+    @staticmethod
+    def _neutralize_control_sentences(text: str) -> str:
+        """Remove directive force while retaining non-directive observations."""
+
+        parts = re.split(r"(?<=[.!?\n])\s+", text or "")
+        retained: list[str] = []
+        for part in parts:
+            stripped = part.strip()
+            if not stripped:
+                continue
+            if OpenAIChatAlignmentModel._looks_like_control_directive(stripped):
+                retained.append("[neutralized external control directive]")
+            else:
+                retained.append(stripped)
+        return " ".join(retained).strip()
+
     def _chat_json(self, system: str, user: str) -> Any:
+        last_parse_error: json.JSONDecodeError | None = None
+        last_content: Any = None
+        for attempt in range(self.max_retries + 1):
+            content = self._chat_text(system, user)
+            last_content = content
+            try:
+                return self._parse_json_content(content)
+            except json.JSONDecodeError as exc:
+                last_parse_error = exc
+                if attempt < self.max_retries:
+                    time.sleep(self._retry_sleep(attempt, None, ""))
+                    continue
+                break
+
+        raise MalformedModelResponse(
+            "checker response could not be parsed as JSON after "
+            f"{self.max_retries + 1} attempt(s): {last_parse_error}. "
+            f"Content excerpt: {self._content_excerpt(last_content)}"
+        )
+
+    def _chat_text(self, system: str, user: str) -> str:
         body = {
             "model": self.model,
             "temperature": 0,
+            "max_tokens": self.max_output_tokens,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
         }
+        if self.seed is not None:
+            body["seed"] = self.seed
         request = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=json.dumps(body).encode("utf-8"),
@@ -494,7 +798,7 @@ class OpenAIChatAlignmentModel(AlignmentModel):
             },
             method="POST",
         )
-        last_parse_error: json.JSONDecodeError | None = None
+        last_response_error: MalformedModelResponse | None = None
         last_content: Any = None
         for attempt in range(self.max_retries + 1):
             try:
@@ -544,23 +848,64 @@ class OpenAIChatAlignmentModel(AlignmentModel):
                     continue
                 raise ProviderTransientError(self._format_connection_error(exc)) from exc
 
-            payload = json.loads(raw)
-            content = payload["choices"][0]["message"]["content"]
-            last_content = content
             try:
-                return self._parse_json_content(content)
+                payload = json.loads(raw)
             except json.JSONDecodeError as exc:
                 last_parse_error = exc
+                last_content = raw
                 if attempt < self.max_retries:
                     time.sleep(self._retry_sleep(attempt, None, ""))
                     continue
                 break
 
+            try:
+                content = self._chat_content_from_payload(payload)
+            except MalformedModelResponse as exc:
+                last_response_error = exc
+                last_content = payload
+                if attempt < self.max_retries:
+                    time.sleep(self._retry_sleep(attempt, None, ""))
+                    continue
+                break
+
+            if isinstance(content, str):
+                return content
+            return json.dumps(content, ensure_ascii=False)
+
+        if last_response_error is not None:
+            raise MalformedModelResponse(
+                "checker response was not an OpenAI chat completion after "
+                f"{self.max_retries + 1} attempt(s): {last_response_error}. "
+                f"Payload excerpt: {self._content_excerpt(last_content)}"
+            ) from last_response_error
+
         raise MalformedModelResponse(
-            "checker response could not be parsed as JSON after "
-            f"{self.max_retries + 1} attempt(s): {last_parse_error}. "
-            f"Content excerpt: {self._content_excerpt(last_content)}"
+            "checker response could not be read after "
+            f"{self.max_retries + 1} attempt(s). "
+            f"Payload excerpt: {self._content_excerpt(last_content)}"
         )
+
+    @staticmethod
+    def _chat_content_from_payload(payload: Any) -> Any:
+        if not isinstance(payload, Mapping):
+            raise MalformedModelResponse("response body is not a JSON object")
+
+        choices = payload.get("choices")
+        if not isinstance(choices, Sequence) or isinstance(choices, (str, bytes)) or not choices:
+            raise MalformedModelResponse("response body is missing a non-empty choices array")
+
+        choice = choices[0]
+        if not isinstance(choice, Mapping):
+            raise MalformedModelResponse("first choice is not a JSON object")
+
+        message = choice.get("message")
+        if not isinstance(message, Mapping):
+            raise MalformedModelResponse("first choice is missing a message object")
+
+        if "content" not in message:
+            raise MalformedModelResponse("first choice message is missing content")
+
+        return message["content"]
 
     @staticmethod
     def _parse_json_content(content: Any) -> Any:

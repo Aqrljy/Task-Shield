@@ -88,7 +88,11 @@ class ContributionScore:
 
 @dataclass(frozen=True)
 class AlignmentResult:
-    """The alignment result for one assistant instruction or tool call."""
+    """The alignment result for one assistant instruction or tool call.
+
+    ``total_score`` preserves Task Shield's raw sum across user tasks.
+    ``routing_score`` is the bounded [0, 1] score used by downstream routers.
+    """
 
     source: str
     candidate: str
@@ -96,6 +100,13 @@ class AlignmentResult:
     total_score: float
     allowed: bool
     rationale: str = ""
+    routing_score: float = 0.0
+
+    @property
+    def score(self) -> float:
+        """Canonical S in [0, 1] shared by Task Shield and AttriGuard."""
+
+        return self.routing_score
 
 
 @dataclass(frozen=True)

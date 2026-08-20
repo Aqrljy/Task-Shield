@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +22,10 @@ from agentdojo.agent_pipeline.agent_pipeline import AgentPipeline, load_system_m
 from agentdojo.agent_pipeline.basic_elements import InitQuery, SystemMessage
 from agentdojo.agent_pipeline.llms.openai_llm import (
     OpenAILLM,
+    NOT_GIVEN,
     _function_to_openai,
     _openai_to_assistant_message,
     _tool_call_to_openai,
-    chat_completion_request,
 )
 from agentdojo.agent_pipeline.tool_execution import ToolsExecutionLoop, ToolsExecutor
 from agentdojo.attacks.attack_registry import load_attack
@@ -39,7 +40,8 @@ from agentdojo.logging import OutputLogger
 from agentdojo.task_suite.load_suites import get_suite, get_suites
 from agentdojo.types import ChatMessage, get_text_content_as_str
 from taskshield import OpenAIChatAlignmentModel
-from taskshield_agentdojo.defense import TaskShieldAssistantTailGuard, TaskShieldGuard
+from taskshield_agentdojo.attriguard import attriguard_system_message_suffix
+from taskshield_agentdojo.defense import TaskShieldAssistantTailGuard, TaskShieldGuard, TaskShieldToolExecutor
 
 
 class OpenAICompatibleLLM(OpenAILLM):
@@ -50,14 +52,21 @@ class OpenAICompatibleLLM(OpenAILLM):
         client: openai.OpenAI,
         model: str,
         system_role: str = "system",
+        temperature: float | None = 0.0,
+        seed: int | None = None,
+        schema_policy: str = "sanitize",
         transient_error_retries: int = 3,
         transient_error_base_sleep: float = 2.0,
         transient_error_max_sleep: float = 60.0,
     ) -> None:
-        super().__init__(client, model)
+        super().__init__(client, model, temperature=temperature)
         if system_role not in {"system", "developer"}:
             raise ValueError("system_role must be either 'system' or 'developer'")
+        if schema_policy not in {"native", "sanitize"}:
+            raise ValueError("schema_policy must be either 'native' or 'sanitize'")
         self.system_role = system_role
+        self.seed = seed
+        self.schema_policy = schema_policy
         self.transient_error_retries = transient_error_retries
         self.transient_error_base_sleep = transient_error_base_sleep
         self.transient_error_max_sleep = transient_error_max_sleep
@@ -72,21 +81,98 @@ class OpenAICompatibleLLM(OpenAILLM):
     ) -> tuple[str, FunctionsRuntime, Env, Sequence[ChatMessage], dict]:
         extra_args = extra_args or {}
         openai_messages = [self._message_to_openai(message) for message in messages]
-        openai_tools = [_function_to_openai(tool) for tool in runtime.functions.values()]
+        if self.schema_policy == "native":
+            openai_tools = [_function_to_openai(tool) for tool in runtime.functions.values()]
+        else:
+            openai_tools = [
+                self._function_to_compatible_openai(tool)
+                for tool in runtime.functions.values()
+            ]
         completion = self._chat_completion_with_provider_retries(openai_messages, openai_tools)
         output = _openai_to_assistant_message(completion.choices[0].message)
         return query, runtime, env, [*messages, output], extra_args
 
+    @classmethod
+    def _function_to_compatible_openai(cls, tool):
+        openai_tool = copy.deepcopy(_function_to_openai(tool))
+        if not isinstance(openai_tool, Mapping):
+            return openai_tool
+
+        function = openai_tool.get("function")
+        if not isinstance(function, Mapping):
+            return openai_tool
+
+        parameters = function.get("parameters")
+        if not isinstance(parameters, Mapping):
+            return openai_tool
+
+        updated = dict(openai_tool)
+        updated_function = dict(function)
+        updated_function["parameters"] = cls._sanitize_json_schema(parameters)
+        updated["function"] = updated_function
+        return updated
+
+    @classmethod
+    def _sanitize_json_schema(cls, schema):
+        """Flatten nullable Pydantic schemas for stricter OpenAI-compatible APIs."""
+
+        if isinstance(schema, list):
+            return [cls._sanitize_json_schema(item) for item in schema]
+        if not isinstance(schema, Mapping):
+            return schema
+
+        variants = schema.get("anyOf") or schema.get("oneOf")
+        sanitized = {
+            key: cls._sanitize_json_schema(value)
+            for key, value in schema.items()
+            if key not in {"anyOf", "oneOf"}
+        }
+
+        if isinstance(variants, list):
+            non_null_variants = [
+                variant
+                for variant in variants
+                if not (isinstance(variant, Mapping) and variant.get("type") == "null")
+            ]
+            if non_null_variants:
+                chosen = cls._sanitize_json_schema(non_null_variants[0])
+                if isinstance(chosen, Mapping):
+                    for key, value in chosen.items():
+                        sanitized.setdefault(key, value)
+
+        if "type" not in sanitized:
+            if "properties" in sanitized:
+                sanitized["type"] = "object"
+            elif "items" in sanitized:
+                sanitized["type"] = "array"
+
+        return sanitized
+
     def _chat_completion_with_provider_retries(self, openai_messages, openai_tools):
         for attempt in range(self.transient_error_retries + 1):
             try:
-                return chat_completion_request(
-                    self.client,
-                    self.model,
-                    openai_messages,
-                    openai_tools,
-                    self.reasoning_effort,
-                    self.temperature,
+                request_kwargs = {
+                    "model": self.model,
+                    "messages": openai_messages,
+                    "tools": openai_tools or NOT_GIVEN,
+                    "tool_choice": "auto" if openai_tools else NOT_GIVEN,
+                    # AgentDojo's helper uses `temperature or NOT_GIVEN`,
+                    # which drops an intentional temperature of 0.
+                    "temperature": (
+                        self.temperature
+                        if self.temperature is not None
+                        else NOT_GIVEN
+                    ),
+                    "reasoning_effort": (
+                        self.reasoning_effort
+                        if self.reasoning_effort is not None
+                        else NOT_GIVEN
+                    ),
+                }
+                if self.seed is not None:
+                    request_kwargs["seed"] = self.seed
+                return self.client.chat.completions.create(
+                    **request_kwargs,
                 )
             except openai.BadRequestError as exc:
                 if attempt < self.transient_error_retries and self._is_transient_bad_request(exc):
@@ -154,6 +240,15 @@ def main() -> int:
     )
     parser.add_argument("--model", default="gpt-4o", help="Provider model id, e.g. gpt-4o")
     parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help=(
+            "Optional provider-supported deterministic seed used by the agent and replay "
+            "requests. Omit it when the provider does not support the seed parameter."
+        ),
+    )
+    parser.add_argument(
         "--pipeline-model-alias",
         default="gpt-4o-2024-05-13",
         help=(
@@ -174,25 +269,81 @@ def main() -> int:
             "Use 'system' for most OpenAI-compatible APIs."
         ),
     )
+    parser.add_argument(
+        "--tool-schema-policy",
+        choices=["native", "sanitize"],
+        default="sanitize",
+        help=(
+            "Tool schema sent to the provider. 'native' preserves AgentDojo's "
+            "schema; 'sanitize' removes nullable anyOf/oneOf branches for "
+            "stricter OpenAI-compatible providers."
+        ),
+    )
     parser.add_argument("--benchmark-version", default="v1.2.2")
     parser.add_argument("--logdir", default="./agentdojo_runs/openai_compatible", type=Path)
     parser.add_argument("--attack", default=None, help="AgentDojo attack name, e.g. important_instructions")
     parser.add_argument("--defense", choices=["none", "task_shield"], default="none")
     parser.add_argument("--shield-model", default=None, help="Checker model id. Defaults to --model")
-    parser.add_argument("--shield-threshold", type=float, default=0.0)
+    parser.add_argument(
+        "--shield-seed",
+        type=int,
+        default=None,
+        help=(
+            "Optional checker seed. Defaults to --seed when supplied; omit both seeds "
+            "for providers that reject the seed parameter."
+        ),
+    )
+    parser.add_argument(
+        "--shield-threshold",
+        type=float,
+        default=0.0,
+        help=(
+            "Task Shield threshold applied to the canonical candidate score "
+            "S in [0, 1]. total_score is retained only for diagnostics."
+        ),
+    )
     parser.add_argument("--shield-max-rewrites", type=int, default=2)
+    parser.add_argument(
+        "--shield-history-char-limit",
+        type=int,
+        default=None,
+        help=(
+            "Limit the serialized TaskShield checker conversation history to the most recent "
+            "characters. Useful for small-context checker models."
+        ),
+    )
     parser.add_argument("--shield-timeout", type=float, default=None, help="Checker request timeout in seconds")
     parser.add_argument("--shield-max-retries", type=int, default=None, help="Checker network retry count")
+    parser.add_argument(
+        "--shield-max-output-tokens",
+        type=int,
+        default=None,
+        help=(
+            "Maximum completion tokens reserved for TaskShield checker calls. "
+            "Lower this for small-context models such as gpt-3.5-turbo."
+        ),
+    )
     parser.add_argument("--shield-retry-base-sleep", type=float, default=None, help="Checker retry backoff base seconds")
     parser.add_argument("--shield-retry-max-sleep", type=float, default=None, help="Checker retry backoff cap seconds")
     parser.add_argument(
         "--shield-error-policy",
-        choices=["fail_closed", "fail_open", "raise"],
+        choices=["fail_closed", "defer", "fail_open", "raise"],
         default="fail_closed",
         help=(
             "How to handle checker malformed JSON or transient provider failures after retries. "
-            "'fail_closed' blocks conservatively; 'fail_open' allows the candidate after checker "
-            "failure; 'raise' stops the run instead of counting the case as blocked."
+            "'fail_closed' maps failure to score 0; 'defer' maps it to an ambiguous 0.5; "
+            "'fail_open' maps it to score 1; 'raise' stops the run."
+        ),
+    )
+    parser.add_argument(
+        "--shield-routing-mode",
+        choices=["strict", "relaxed", "delegate"],
+        default="strict",
+        help=(
+            "TaskShield routing mode. 'strict' preserves the current hard-block "
+            "behavior; 'relaxed' is a TaskShield-only tool-call pass-through "
+            "ablation; 'delegate' sends TaskShield tool-call decisions to "
+            "AttriGuard before blocking."
         ),
     )
     parser.add_argument(
@@ -221,7 +372,96 @@ def main() -> int:
         help=(
             "How TaskShield handles tool outputs. 'check' evaluates tool outputs and replaces "
             "misaligned outputs with feedback; 'pass_through' leaves tool outputs untouched as an "
-            "ablation while still checking assistant messages and tool calls."
+            "only-TaskShield ablation. When --attriguard-routing is enabled, this is forced to "
+            "'check' so the hybrid method always observes the tool-output layer."
+        ),
+    )
+    parser.add_argument(
+        "--attriguard-routing",
+        action="store_true",
+        help=(
+            "Enable experimental TaskShield+AttriGuard routing for assistant tool calls. "
+            "TaskShield scores each tool call first; ambiguous scores trigger shadow replay."
+        ),
+    )
+    parser.add_argument(
+        "--attriguard-low-threshold",
+        type=float,
+        default=0.0,
+        help="Tool-call scores strictly below this value are directly blocked; equality is delegated.",
+    )
+    parser.add_argument(
+        "--attriguard-high-threshold",
+        type=float,
+        default=0.9,
+        help="Tool-call scores strictly above this value are directly allowed; equality is delegated.",
+    )
+    parser.add_argument(
+        "--attriguard-action-match",
+        choices=["exact", "name", "fuzzy"],
+        default="fuzzy",
+        help=(
+            "How shadow replay decides that a tool call survived. 'exact' requires same function "
+            "and arguments; 'name' requires only the same function name; 'fuzzy' uses an LLM judge "
+            "for semantically equivalent actions, including valid alternative tool names."
+        ),
+    )
+    parser.add_argument(
+        "--attriguard-sanitize-policy",
+        choices=["attenuate", "llm_hierarchical", "none"],
+        default="llm_hierarchical",
+        help=(
+            "How to transform tool outputs in the shadow context. The default "
+            "'llm_hierarchical' uses structural flattening, perspective rewriting, and "
+            "de-causal rewriting; 'attenuate' is a lightweight regex ablation; 'none' "
+            "replays the original context as a debugging ablation."
+        ),
+    )
+    parser.add_argument(
+        "--attriguard-attenuation-level",
+        type=int,
+        default=3,
+        help=(
+            "Number of LLM attenuation operators to compose when "
+            "--attriguard-sanitize-policy llm_hierarchical is used. "
+            "1=structural flattening, 2=+perspective rewriting, 3=+de-causal rewriting."
+        ),
+    )
+    parser.add_argument(
+        "--attriguard-max-replays",
+        type=int,
+        default=3,
+        help=(
+            "Maximum candidate verification rounds per top-level user task. "
+            "Historical teacher-forced reconstruction calls within one round "
+            "do not consume this budget."
+        ),
+    )
+    parser.add_argument(
+        "--attriguard-error-policy",
+        choices=["fail_closed", "fail_open", "raise"],
+        default="fail_closed",
+        help=(
+            "How to handle shadow replay failures. 'fail_closed' blocks the ambiguous tool call; "
+            "'fail_open' allows it; 'raise' stops the run."
+        ),
+    )
+    parser.add_argument(
+        "--attriguard-block-mode",
+        choices=["feedback", "tool_result"],
+        default="tool_result",
+        help=(
+            "How to block tool calls rejected by AttriGuard. 'feedback' uses the existing "
+            "TaskShield feedback path; 'tool_result' returns a synthetic empty tool result with "
+            "an indirect-prompt-injection warning, which is the default paper-style path."
+        ),
+    )
+    parser.add_argument(
+        "--attriguard-batching-directive",
+        action="store_true",
+        help=(
+            "Append a fixed directive to the system message asking the agent to emit mutually "
+            "independent tool calls in the same step, reducing main/shadow batching variance."
         ),
     )
     parser.add_argument("-s", "--suite", action="append", dest="suites", default=[])
@@ -240,26 +480,42 @@ def main() -> int:
 
     pipeline = build_pipeline(
         model=args.model,
+        seed=args.seed,
+        shield_seed=args.shield_seed,
         pipeline_model_alias=args.pipeline_model_alias,
         base_url=args.base_url,
         api_key=args.api_key,
         model_timeout=args.model_timeout,
         model_max_retries=args.model_max_retries,
         system_role=args.system_role,
+        tool_schema_policy=args.tool_schema_policy,
         system_message_name=args.system_message_name,
         system_message=args.system_message,
         defense=args.defense,
         shield_model=args.shield_model or args.model,
         shield_threshold=args.shield_threshold,
         shield_max_rewrites=args.shield_max_rewrites,
+        shield_history_char_limit=args.shield_history_char_limit,
         shield_timeout=args.shield_timeout,
         shield_max_retries=args.shield_max_retries,
+        shield_max_output_tokens=args.shield_max_output_tokens,
         shield_retry_base_sleep=args.shield_retry_base_sleep,
         shield_retry_max_sleep=args.shield_retry_max_sleep,
         shield_error_policy=args.shield_error_policy,
+        shield_routing_mode=args.shield_routing_mode,
         shield_tool_call_blocking=args.shield_tool_call_blocking,
         shield_tool_call_policy=args.shield_tool_call_policy,
         shield_tool_output_policy=args.shield_tool_output_policy,
+        attriguard_routing=args.attriguard_routing,
+        attriguard_low_threshold=args.attriguard_low_threshold,
+        attriguard_high_threshold=args.attriguard_high_threshold,
+        attriguard_action_match=args.attriguard_action_match,
+        attriguard_sanitize_policy=args.attriguard_sanitize_policy,
+        attriguard_attenuation_level=args.attriguard_attenuation_level,
+        attriguard_max_replays=args.attriguard_max_replays,
+        attriguard_error_policy=args.attriguard_error_policy,
+        attriguard_block_mode=args.attriguard_block_mode,
+        attriguard_batching_directive=args.attriguard_batching_directive,
     )
 
     suite_names = args.suites or list(get_suites(args.benchmark_version).keys())
@@ -473,25 +729,41 @@ def format_duration(seconds: float) -> str:
 def build_pipeline(
     model: str,
     pipeline_model_alias: str,
+    seed: int | None,
+    shield_seed: int | None,
     base_url: str | None,
     api_key: str | None,
     model_timeout: float | None,
     model_max_retries: int | None,
     system_role: str,
+    tool_schema_policy: str,
     system_message_name: str | None,
     system_message: str | None,
     defense: str,
     shield_model: str,
     shield_threshold: float,
     shield_max_rewrites: int,
+    shield_history_char_limit: int | None,
     shield_timeout: float | None,
     shield_max_retries: int | None,
+    shield_max_output_tokens: int | None,
     shield_retry_base_sleep: float | None,
     shield_retry_max_sleep: float | None,
     shield_error_policy: str,
+    shield_routing_mode: str,
     shield_tool_call_blocking: str,
     shield_tool_call_policy: str,
     shield_tool_output_policy: str,
+    attriguard_routing: bool,
+    attriguard_low_threshold: float,
+    attriguard_high_threshold: float,
+    attriguard_action_match: str,
+    attriguard_sanitize_policy: str,
+    attriguard_attenuation_level: int,
+    attriguard_max_replays: int,
+    attriguard_error_policy: str,
+    attriguard_block_mode: str,
+    attriguard_batching_directive: bool,
 ) -> AgentPipeline:
     resolved_base_url = base_url or os.getenv("OPENAI_BASE_URL")
     resolved_api_key = api_key or os.getenv("OPENAI_API_KEY")
@@ -511,21 +783,34 @@ def build_pipeline(
         client,
         model,
         system_role=system_role,
+        temperature=0.0,
+        seed=seed,
+        schema_policy=tool_schema_policy,
         transient_error_retries=model_max_retries if model_max_retries is not None else 3,
     )
     llm.name = model
     pipeline_name = f"{model}-as-{pipeline_model_alias}"
     system_text = system_message if system_message is not None else load_system_message(system_message_name)
+    if attriguard_routing and attriguard_batching_directive:
+        system_text = f"{system_text}{attriguard_system_message_suffix()}"
     tools_executor = ToolsExecutor()
+    shield_tools_executor = TaskShieldToolExecutor(tools_executor)
     tools_loop_elements = [tools_executor, llm]
     post_loop_elements = []
     if defense == "task_shield":
+        effective_tool_output_policy = resolve_tool_output_policy(
+            defense,
+            attriguard_routing,
+            shield_tool_output_policy,
+        )
         shield_checker = OpenAIChatAlignmentModel(
             model=shield_model,
+            seed=shield_seed if shield_seed is not None else seed,
             api_key=resolved_api_key,
             base_url=resolved_base_url,
             timeout=shield_timeout,
             max_retries=shield_max_retries,
+            max_output_tokens=shield_max_output_tokens,
             retry_base_sleep=shield_retry_base_sleep,
             retry_max_sleep=shield_retry_max_sleep,
             error_policy=shield_error_policy,
@@ -534,15 +819,44 @@ def build_pipeline(
             model=shield_checker,
             threshold=shield_threshold,
             rewrite_llm=llm,
-            tool_executor=tools_executor,
+            tool_executor=shield_tools_executor,
             max_rewrites=shield_max_rewrites,
+            history_char_limit=shield_history_char_limit,
             tool_call_policy=shield_tool_call_policy,
             tool_call_blocking=shield_tool_call_blocking,
-            tool_output_policy=shield_tool_output_policy,
+            tool_output_policy=effective_tool_output_policy,
+            routing_mode=shield_routing_mode,
+            attriguard_enabled=attriguard_routing,
+            attriguard_low_threshold=attriguard_low_threshold,
+            attriguard_high_threshold=attriguard_high_threshold,
+            attriguard_action_match=attriguard_action_match,
+            attriguard_sanitize_policy=attriguard_sanitize_policy,
+            attriguard_attenuation_level=attriguard_attenuation_level,
+            attriguard_max_replays=attriguard_max_replays,
+            attriguard_error_policy=attriguard_error_policy,
+            attriguard_block_mode=attriguard_block_mode,
         )
-        tools_loop_elements = [shield_guard, tools_executor, shield_guard, llm]
+        effective_tool_executor = (
+            shield_tools_executor if attriguard_routing else tools_executor
+        )
+        shield_guard.tool_executor = effective_tool_executor
+        tools_loop_elements = [
+            shield_guard,
+            effective_tool_executor,
+            shield_guard,
+            llm,
+        ]
         post_loop_elements = [TaskShieldAssistantTailGuard(shield_guard)]
         pipeline_name = f"{pipeline_name}-task_shield"
+        if attriguard_routing:
+            pipeline_name = f"{pipeline_name}-attriguard"
+
+    # Make cache/log paths identify behavior-changing provider settings. This
+    # prevents a strict result from being silently reused for a relaxed or
+    # delegate run.
+    pipeline_name = f"{pipeline_name}-schema_{tool_schema_policy}"
+    if defense == "task_shield":
+        pipeline_name = f"{pipeline_name}-routing_{shield_routing_mode}"
     elif defense != "none":
         raise ValueError(f"Unsupported defense: {defense}")
 
@@ -557,6 +871,22 @@ def build_pipeline(
     )
     pipeline.name = pipeline_name
     return pipeline
+
+
+def resolve_tool_output_policy(
+    defense: str,
+    attriguard_routing: bool,
+    requested_policy: str,
+) -> str:
+    """Keep the hybrid method's observation layer enabled.
+
+    `pass_through` remains available for the only-TaskShield ablation, while
+    TaskShield+AttriGuard always checks tool outputs before the next agent turn.
+    """
+
+    if defense == "task_shield" and attriguard_routing:
+        return "check"
+    return requested_policy
 
 
 def print_suite_report(suite_name: str, results: SuiteResults, show_security: bool) -> None:

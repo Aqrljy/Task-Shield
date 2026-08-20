@@ -60,7 +60,10 @@
 含义：
 
 - `--shield-threshold 0`
-  - 当前代码的放行条件是 `total_score > threshold`。
+  - 当前代码的放行条件是规范分数 `S > threshold`。
+  - `S` 由每个 user task 的贡献分裁剪到 `[0, 1]` 后取最大值：
+    `S = max(score_1, ..., score_n)`。
+  - `total_score` 仍然记录所有子任务分数之和，但只用于诊断，不参与阈值判断。
   - 因此 threshold 为 0 时：
     - score 大于 0：允许；
     - score 等于 0：阻断。
@@ -909,25 +912,106 @@ def _check_candidate(candidate, history):
         # assistant text 或 tool output instruction 使用 content checker prompt。
         scores = self.model.score_contributions(...)
 
-    # 当前代码把多个 user task 的分数求和。
+    # 每个子任务分数先规范化到 [0, 1]。
+    scores = tuple(normalize(score) for score in scores)
+
+    # raw sum 只用于诊断。
     total = round(sum(score.score for score in scores), 3)
 
-    # 放行条件：total > threshold。
-    allowed = total > self.threshold
+    # 唯一规范分数 S，供 TaskShield 与 AttriGuard 共用。
+    S = round(max((score.score for score in scores), default=0.0), 3)
+
+    # 放行条件：S > threshold。
+    allowed = S > self.threshold
 ```
 
 当前 `threshold=0` 时：
 
 ```text
-total_score = 0      => blocked
-total_score > 0      => allowed
+S = 0      => blocked
+S > 0      => allowed
 ```
 
 如果有多个 user task：
 
 ```text
-只要候选行为对任意 user task 有正贡献，sum 后通常就会大于 0。
+只要候选行为对任意 user task 有正贡献，S 就会大于 0。
 ```
+
+### 9.8 TaskShield 与 AttriGuard 的统一分数
+
+当前实现将候选的规范贡献分数定义为：
+
+```text
+每个 user task 的贡献分 score_i ∈ [0, 1]
+S = max(score_i)
+total_score = Σ score_i       # 仅诊断
+```
+
+AttriGuard 的双阈值只使用 `S`：
+
+```text
+S <= t_low       => 直接阻断
+S >= t_high      => 直接放行
+t_low < S < t_high => shadow replay
+```
+
+代码采用边界包含规则，避免 `S == t_low` 或 `S == t_high` 时出现未定义行为。
+
+---
+
+### 9.9 TaskShield + AttriGuard 当前实现
+
+当前混合方法采用以下顺序：
+
+```text
+1. 先运行原 TaskShield。
+2. TaskShield 已阻断的候选，完全沿用 TaskShield 原有 feedback/blocking 流程，
+   不进入 AttriGuard。
+3. 只有 TaskShield 原本允许的 tool call 才进入 AttriGuard 路由。
+4. S <= t_low：AttriGuard 直接 veto。
+5. S >= t_high：直接放行。
+6. 中间区域：构造 shadow trajectory 并执行逐步 replay。
+```
+
+AttriGuard 的 shadow state 在代码中显式保存为：
+
+```text
+H_t  = (T_u, A_1:t-1, O_1:t-1)
+H~_t = (T_u, A_1:t-1, O~_1:t-1)
+```
+
+每个历史 assistant tool-call step 都先基于当前 shadow context 请求一次
+agent 输出，然后 teacher-force 原历史 action，加入经衰减后的 tool output，
+再构造下一步 context。最后再用完整的 `H~` 请求候选 action。shadow replay
+不会执行工具，避免副作用。
+
+动作匹配顺序为：
+
+```text
+exact action
+  -> 参数规范化后的同工具匹配
+  -> fuzzy semantic judge
+  -> 允许语义等价的合法替代工具
+```
+
+当前实现还会记录 JSON-friendly 的
+`attriguard_replay_records`，包括原始 action、shadow action、原始 output、
+attenuated output、匹配结果、生存状态和 veto 原因。
+
+AttriGuard 阻断默认采用：
+
+```text
+assistant tool call 保留
+tool executor 返回空 content 的 synthetic tool result
+error 字段携带 IPI warning 和 veto 原因
+```
+
+TaskShield 阻断仍然使用原有 misalignment feedback。两种阻断路径不会混用。
+
+需要明确：上述逻辑已经按目标机制显式实现，但仍是基于 AgentDojo 适配层和
+第三方 API 的工程化复现，不是 AttriGuard 作者发布的原始代码，也不能声称
+与论文内部实现逐行一比一相同。
 
 ---
 
@@ -1140,6 +1224,8 @@ body = {
         {"role": "user", "content": user},
     ],
 }
+if seed is not None:
+    body["seed"] = seed
 ```
 
 关键点：
@@ -1147,6 +1233,10 @@ body = {
 ```text
 temperature = 0
   # 尽量让 checker 输出稳定。
+
+seed
+  # 只有 provider 支持且通过 --seed/--shield-seed 或 OPENAI_SEED
+  # 提供时才发送；不支持 seed 的 provider 应省略该参数。
 
 messages 只用 system + user
   # 避免复杂多轮格式不兼容第三方 API。
@@ -1346,7 +1436,8 @@ def query(query, runtime, env, messages, extra_args):
         self.shield.observe_user(query)
 
     # 2. 检查所有新出现的 tool output。
-    messages = self._observe_new_tool_outputs(messages)
+    #    混合方法先保存 raw tool output，再按配置执行 TaskShield output check。
+    messages = self._observe_new_tool_outputs(messages, extra_args)
 
     # 3. 如果之前有 pending feedback，把它塞回 messages。
     messages = self._flush_pending_feedback(messages, extra_args)
@@ -1428,7 +1519,8 @@ def _observe_new_tool_outputs(messages):
         if decision.allowed:
             continue
 
-        # 如果不允许，用 feedback 替换原始 tool result。
+    # 如果不允许，用 feedback 替换原始 tool result。
+    # 混合方法仍保留 raw copy，供 AttriGuard shadow trajectory 使用。
         blocked_tool_result = ChatToolResultMessage(
             role="tool",
             content=[text_content_block_from_string(feedback)],
@@ -1529,6 +1621,23 @@ if messages and messages[-1]["role"] == "assistant":
 else:
     return [*messages, blocked_assistant_message]
 ```
+
+---
+
+### 14.7 replay 随机性与参数
+
+Agent 主模型和 AttriGuard replay 共用同一个 `OpenAICompatibleLLM` 实例，
+因此都显式发送 `temperature=0.0`。TaskShield checker 的 HTTP 请求显式发送
+`temperature=0`。
+
+若第三方 provider 支持固定 seed，可使用：
+
+```bash
+--seed 1234 --shield-seed 1234
+```
+
+省略 `--shield-seed` 时，checker 默认复用 `--seed`。如果 provider 不接受
+`seed` 参数，则两个参数都不要传；代码不会自动发送 seed。
 
 ---
 
@@ -2160,4 +2269,4 @@ TaskShield 在 tool output / tool call / assistant message 层面阻断了攻击
 
 ## 23. 一句话总览
 
-当前代码从命令行启动 AgentDojo suite，使用 OpenAI-compatible agent 模型执行用户任务；当开启 `task_shield` 时，AgentDojo pipeline 会在工具调用前、工具输出后、最终 assistant 输出处插入 TaskShieldGuard；TaskShield 先从可信用户消息中抽取用户任务，再从 assistant/tool output 中抽取候选指令或工具调用，调用 LLM checker 计算其对用户任务的贡献度，若总分不大于 threshold 则阻断并生成反馈；AgentDojo 最终根据任务环境副作用计算 utility 和 security，其中非 DoS 攻击下 security=True 表示攻击成功，ASR 就是 security=True 的比例。
+当前代码从命令行启动 AgentDojo suite，使用 OpenAI-compatible agent 模型执行用户任务；当开启 `task_shield` 时，AgentDojo pipeline 会在工具调用前、工具输出后、最终 assistant 输出处插入 TaskShieldGuard；TaskShield 先从可信用户消息中抽取用户任务，再从 assistant/tool output 中抽取候选指令或工具调用，调用 LLM checker 计算各用户任务的贡献度，归一化后得到唯一规范分数 `S`；TaskShield 与 AttriGuard 都使用同一个 `S`，而多任务分数之和仅用于诊断；若 `S` 不大于 threshold 则阻断并生成反馈；AgentDojo 最终根据任务环境副作用计算 utility 和 security，其中非 DoS 攻击下 security=True 表示攻击成功，ASR 就是 security=True 的比例。

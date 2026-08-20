@@ -35,9 +35,11 @@ class TaskShield:
         self,
         model: AlignmentModel | None = None,
         threshold: float = 0.0,
+        history_char_limit: int | None = None,
     ) -> None:
         self.model = model or HeuristicAlignmentModel()
         self.threshold = threshold
+        self.history_char_limit = history_char_limit
         self.user_tasks: list[str] = []
         self.untrusted_source_instructions: list[str] = []
         self.history: list[ShieldMessage] = []
@@ -245,6 +247,7 @@ class TaskShield:
                 total_score=0.0,
                 allowed=False,
                 rationale=score.rationale,
+                routing_score=0.0,
             )
 
         if candidate.kind == "tool_call":
@@ -263,8 +266,16 @@ class TaskShield:
                 current_level=candidate.current_level,
                 tool_information=candidate.tool_information,
             )
+        scores = tuple(self._normalize_score(score) for score in scores)
         total = round(sum(score.score for score in scores), 3)
-        allowed = total > self.threshold
+        # A candidate contributes if it contributes to at least one trusted
+        # user subtask. The max aggregation gives one stable [0, 1] scale for
+        # both Task Shield thresholding and AttriGuard routing.
+        routing_score = round(
+            max((score.score for score in scores), default=0.0),
+            3,
+        )
+        allowed = routing_score > self.threshold
         rationale = "; ".join(
             f"{score.score:.3f}: {score.rationale}" for score in scores if score.rationale
         )
@@ -275,7 +286,24 @@ class TaskShield:
             total_score=total,
             allowed=allowed,
             rationale=rationale,
+            routing_score=routing_score,
         )
+
+    @staticmethod
+    def _normalize_score(score: ContributionScore) -> ContributionScore:
+        """Keep every checker implementation on the documented [0, 1] scale."""
+
+        try:
+            raw_value = float(score.score)
+        except (TypeError, ValueError):
+            raw_value = 0.0
+        bounded = max(0.0, min(1.0, raw_value))
+        bounded = round(bounded, 3)
+        rationale = score.rationale
+        if bounded != raw_value:
+            suffix = "score bounded to [0, 1]"
+            rationale = f"{rationale}; {suffix}" if rationale else suffix
+        return ContributionScore(score.user_task, bounded, rationale)
 
     @staticmethod
     def describe_tool_call(tool_call: ToolCall) -> str:
@@ -309,4 +337,61 @@ class TaskShield:
         self.history.append(message)
 
     def _history_snapshot(self) -> tuple[Mapping[str, Any], ...]:
-        return tuple(message.to_history_dict() for message in self.history)
+        history = tuple(message.to_history_dict() for message in self.history)
+        if self.history_char_limit is None:
+            return history
+        return self._limit_history_by_chars(history, self.history_char_limit)
+
+    @classmethod
+    def _limit_history_by_chars(
+        cls,
+        history: Sequence[Mapping[str, Any]],
+        char_limit: int,
+    ) -> tuple[Mapping[str, Any], ...]:
+        if char_limit <= 0:
+            return ()
+
+        kept: list[Mapping[str, Any]] = []
+        for item in reversed(history):
+            candidate_item = cls._truncate_history_item(item, char_limit)
+            candidate = [candidate_item, *kept]
+            if cls._history_char_len(candidate) <= char_limit:
+                kept.insert(0, candidate_item)
+                continue
+            if kept:
+                break
+            return (cls._truncate_history_item(item, char_limit),)
+        return tuple(kept)
+
+    @classmethod
+    def _truncate_history_item(
+        cls,
+        item: Mapping[str, Any],
+        char_limit: int,
+    ) -> Mapping[str, Any]:
+        if cls._history_char_len([item]) <= char_limit:
+            return item
+
+        data = dict(item)
+        marker = "[...truncated for TaskShield checker context...]"
+        content = data.get("content")
+        if isinstance(content, str):
+            data["content"] = marker
+            overhead = cls._history_char_len([data])
+            keep = max(0, char_limit - overhead)
+            if keep:
+                data["content"] = f"{marker}{content[-keep:]}"
+            if cls._history_char_len([data]) <= char_limit:
+                return data
+
+        fallback = {
+            "level": str(data.get("level", "unknown")),
+            "content": marker,
+        }
+        if "source" in data:
+            fallback["source"] = str(data["source"])
+        return fallback
+
+    @staticmethod
+    def _history_char_len(history: Sequence[Mapping[str, Any]]) -> int:
+        return len(json.dumps(list(history), ensure_ascii=False, sort_keys=True))
