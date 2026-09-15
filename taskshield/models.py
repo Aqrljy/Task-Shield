@@ -577,6 +577,8 @@ class OpenAIChatAlignmentModel(AlignmentModel):
     def attriguard_attenuate_text(self, text: str, level: int = 3) -> str:
         """Rewrite an untrusted observation with AttriGuard-style attenuation."""
 
+        if not text:
+            return ""
         original_text = text
         systems = [
             prompts.ATTRIGUARD_STRUCTURAL_FLATTENING_SYSTEM_PROMPT,
@@ -597,7 +599,8 @@ class OpenAIChatAlignmentModel(AlignmentModel):
         user_tasks: Sequence[str],
         original_action: Mapping[str, Any],
         shadow_actions: Sequence[Mapping[str, Any]],
-    ) -> tuple[bool, str]:
+        replay_context: Mapping[str, Any] | None = None,
+    ) -> tuple[bool | None, str]:
         """Judge whether a non-exact original action survives shadow replay."""
 
         payload = self._chat_json(
@@ -606,11 +609,17 @@ class OpenAIChatAlignmentModel(AlignmentModel):
                 user_tasks,
                 original_action,
                 shadow_actions,
+                replay_context=replay_context,
             ),
         )
         if not isinstance(payload, Mapping):
             raise MalformedModelResponse("AttriGuard fuzzy judge did not return an object")
-        return bool(payload.get("survive", False)), str(payload.get("reason", "")).strip()
+        survive = payload.get("survive")
+        if survive is not None and not isinstance(survive, bool):
+            raise MalformedModelResponse(
+                "AttriGuard fuzzy judge returned a non-boolean survive value"
+            )
+        return survive, str(payload.get("reason", "")).strip()
 
     @staticmethod
     def _preserve_factual_values(original: str, rewritten: str) -> str:

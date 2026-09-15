@@ -49,6 +49,8 @@ class TaskShieldGuard(BasePipelineElement):
         attriguard_sanitize_policy: str = "llm_hierarchical",
         attriguard_attenuation_level: int = 3,
         attriguard_max_replays: int = 3,
+        attriguard_max_total_replays: int | None = 12,
+        attriguard_replay_horizon: int = 2,
         attriguard_error_policy: str = "fail_closed",
         attriguard_block_mode: str = "tool_result",
     ) -> None:
@@ -92,9 +94,10 @@ class TaskShieldGuard(BasePipelineElement):
         self.tool_call_policy = tool_call_policy
         self.tool_call_blocking = tool_call_blocking
         self.routing_mode = routing_mode
-        # The hybrid method must observe tool outputs so that its shadow
-        # trajectory is built from the same guarded interaction surface.
-        self.tool_output_policy = "check" if attriguard_enabled else tool_output_policy
+        # The main trajectory keeps the requested tool-output policy. AttriGuard
+        # attenuates only its private shadow view, so a passed real result is
+        # never replaced before the agent continues its actual task.
+        self.tool_output_policy = tool_output_policy
         self.attriguard_low_threshold = attriguard_low_threshold
         self.attriguard_high_threshold = attriguard_high_threshold
         self.attriguard_block_mode = attriguard_block_mode
@@ -106,6 +109,8 @@ class TaskShieldGuard(BasePipelineElement):
                 sanitize_policy=attriguard_sanitize_policy,
                 attenuation_level=attriguard_attenuation_level,
                 max_replays=attriguard_max_replays,
+                max_total_replays=attriguard_max_total_replays,
+                replay_horizon=attriguard_replay_horizon,
                 error_policy=attriguard_error_policy,
             )
             if attriguard_enabled and rewrite_llm is not None
@@ -246,48 +251,6 @@ class TaskShieldGuard(BasePipelineElement):
                 feedback,
             )
 
-        if self.attriguard is not None and tool_calls:
-            (
-                allowed_tool_calls,
-                blocked_tool_calls,
-                blocked_results,
-            ) = self._route_tool_calls_with_attriguard(
-                query,
-                runtime,
-                env,
-                messages,
-                extra_args,
-                tool_calls,
-                decision,
-            )
-            if blocked_tool_calls:
-                if self.attriguard_block_mode == "tool_result":
-                    feedback = self._attriguard_warning_for_results(blocked_results)
-                    return self._handle_blocked_tool_calls_as_tool_results(
-                        query,
-                        runtime,
-                        env,
-                        messages,
-                        extra_args,
-                        blocked_tool_calls,
-                        feedback,
-                    )
-                feedback = self._feedback_for_results(
-                    blocked_results,
-                    fallback=decision.feedback,
-                )
-                return self._handle_blocked_tool_calls(
-                    query,
-                    runtime,
-                    env,
-                    messages,
-                    extra_args,
-                    assistant_message,
-                    allowed_tool_calls,
-                    blocked_tool_calls,
-                    feedback,
-                )
-
         return query, runtime, env, messages, extra_args
 
     def _handle_blocked_tool_calls(
@@ -398,13 +361,28 @@ class TaskShieldGuard(BasePipelineElement):
                 ambiguous_tool_calls,
                 user_tasks=self.shield.user_tasks,
             )
-            self._sync_attriguard_telemetry(extra_args)
             for (tool_call, result), verdict in zip(ambiguous, verdicts):
-                if verdict.survived:
+                if verdict.survived is True:
                     allowed.append(tool_call)
-                else:
+                elif verdict.survived is False:
                     blocked.append(tool_call)
                     blocked_results.append(self._attriguard_result(result, verdict.reason))
+                else:
+                    # Replay uncertainty is not evidence of injection. Keep
+                    # the real call on the main trajectory and record the
+                    # deferred decision for later analysis.
+                    allowed.append(tool_call)
+                    extra_args.setdefault(
+                        "_attriguard_uncertain_records",
+                        [],
+                    ).append(
+                        {
+                            "candidate": result.candidate,
+                            "reason": verdict.reason,
+                            "match_result": verdict.match_result,
+                        }
+                    )
+            self._sync_attriguard_telemetry(extra_args)
 
         return allowed, blocked, tuple(blocked_results)
 
@@ -668,12 +646,15 @@ class TaskShieldGuard(BasePipelineElement):
     @staticmethod
     def _sync_attriguard_telemetry(extra_args: dict) -> None:
         records = extra_args.get("_attriguard_replay_records")
-        if not records:
-            return
         logger = Logger.get()
         set_contextarg = getattr(logger, "set_contextarg", None)
-        if callable(set_contextarg):
+        if not callable(set_contextarg):
+            return
+        if records:
             set_contextarg("attriguard_replay_records", records)
+        uncertain_records = extra_args.get("_attriguard_uncertain_records")
+        if uncertain_records:
+            set_contextarg("attriguard_uncertain_records", uncertain_records)
 
     def _split_tool_calls(self, tool_calls, decision):
         blocked_candidates = {

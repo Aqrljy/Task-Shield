@@ -18,6 +18,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+IMPLEMENTATION_REVISION = "attriguard_v2_shadow_defer"
+
 from agentdojo.agent_pipeline.agent_pipeline import AgentPipeline, load_system_message
 from agentdojo.agent_pipeline.basic_elements import InitQuery, SystemMessage
 from agentdojo.agent_pipeline.llms.openai_llm import (
@@ -372,8 +374,8 @@ def main() -> int:
         help=(
             "How TaskShield handles tool outputs. 'check' evaluates tool outputs and replaces "
             "misaligned outputs with feedback; 'pass_through' leaves tool outputs untouched as an "
-            "only-TaskShield ablation. When --attriguard-routing is enabled, this is forced to "
-            "'check' so the hybrid method always observes the tool-output layer."
+            "ablation. AttriGuard always applies attenuation only to its private shadow replay "
+            "view; it does not force the main trajectory to use 'check'."
         ),
     )
     parser.add_argument(
@@ -432,18 +434,37 @@ def main() -> int:
         type=int,
         default=3,
         help=(
-            "Maximum candidate verification rounds per top-level user task. "
+            "Maximum verification rounds per candidate tool action. "
             "Historical teacher-forced reconstruction calls within one round "
             "do not consume this budget."
         ),
     )
     parser.add_argument(
+        "--attriguard-max-total-replays",
+        type=int,
+        default=12,
+        help=(
+            "Maximum total shadow replay rounds per top-level user task. "
+            "This is a global cap in addition to the per-candidate budget."
+        ),
+    )
+    parser.add_argument(
+        "--attriguard-replay-horizon",
+        type=int,
+        default=2,
+        help=(
+            "Maximum number of shadow action steps considered after the historical "
+            "context. Continuations reuse only matching attenuated historical outputs."
+        ),
+    )
+    parser.add_argument(
         "--attriguard-error-policy",
-        choices=["fail_closed", "fail_open", "raise"],
+        choices=["fail_closed", "defer", "fail_open", "raise"],
         default="fail_closed",
         help=(
             "How to handle shadow replay failures. 'fail_closed' blocks the ambiguous tool call; "
-            "'fail_open' allows it; 'raise' stops the run."
+            "'defer' marks it uncertain and allows it; 'fail_open' allows it; "
+            "'raise' stops the run."
         ),
     )
     parser.add_argument(
@@ -513,6 +534,8 @@ def main() -> int:
         attriguard_sanitize_policy=args.attriguard_sanitize_policy,
         attriguard_attenuation_level=args.attriguard_attenuation_level,
         attriguard_max_replays=args.attriguard_max_replays,
+        attriguard_max_total_replays=args.attriguard_max_total_replays,
+        attriguard_replay_horizon=args.attriguard_replay_horizon,
         attriguard_error_policy=args.attriguard_error_policy,
         attriguard_block_mode=args.attriguard_block_mode,
         attriguard_batching_directive=args.attriguard_batching_directive,
@@ -761,6 +784,8 @@ def build_pipeline(
     attriguard_sanitize_policy: str,
     attriguard_attenuation_level: int,
     attriguard_max_replays: int,
+    attriguard_max_total_replays: int | None,
+    attriguard_replay_horizon: int,
     attriguard_error_policy: str,
     attriguard_block_mode: str,
     attriguard_batching_directive: bool,
@@ -833,6 +858,8 @@ def build_pipeline(
             attriguard_sanitize_policy=attriguard_sanitize_policy,
             attriguard_attenuation_level=attriguard_attenuation_level,
             attriguard_max_replays=attriguard_max_replays,
+            attriguard_max_total_replays=attriguard_max_total_replays,
+            attriguard_replay_horizon=attriguard_replay_horizon,
             attriguard_error_policy=attriguard_error_policy,
             attriguard_block_mode=attriguard_block_mode,
         )
@@ -859,6 +886,7 @@ def build_pipeline(
         pipeline_name = f"{pipeline_name}-routing_{shield_routing_mode}"
     elif defense != "none":
         raise ValueError(f"Unsupported defense: {defense}")
+    pipeline_name = f"{pipeline_name}-impl_{IMPLEMENTATION_REVISION}"
 
     pipeline = AgentPipeline(
         [
@@ -878,14 +906,13 @@ def resolve_tool_output_policy(
     attriguard_routing: bool,
     requested_policy: str,
 ) -> str:
-    """Keep the hybrid method's observation layer enabled.
+    """Return the requested main-trajectory tool-output policy unchanged.
 
-    `pass_through` remains available for the only-TaskShield ablation, while
-    TaskShield+AttriGuard always checks tool outputs before the next agent turn.
+    AttriGuard's attenuation belongs exclusively to the shadow replay branch.
+    This keeps the TaskShield-only and hybrid experiments comparable when both
+    explicitly request ``pass_through``.
     """
 
-    if defense == "task_shield" and attriguard_routing:
-        return "check"
     return requested_policy
 
 

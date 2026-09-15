@@ -278,17 +278,17 @@ class TaskShieldTests(unittest.TestCase):
         self.assertGreaterEqual(result.routing_score, 0.0)
         self.assertLessEqual(result.routing_score, 1.0)
 
-    def test_attriguard_forces_tool_output_check(self):
+    def test_attriguard_preserves_requested_tool_output_policy(self):
         self.assertEqual(
             resolve_tool_output_policy("task_shield", True, "pass_through"),
-            "check",
+            "pass_through",
         )
         self.assertEqual(
             resolve_tool_output_policy("task_shield", False, "pass_through"),
             "pass_through",
         )
 
-    def test_guard_forces_tool_output_check_when_attriguard_is_enabled(self):
+    def test_guard_preserves_requested_tool_output_policy_when_attriguard_is_enabled(self):
         try:
             from taskshield_agentdojo.defense import TaskShieldGuard
         except ModuleNotFoundError as exc:
@@ -300,7 +300,7 @@ class TaskShieldTests(unittest.TestCase):
             attriguard_enabled=True,
             tool_output_policy="pass_through",
         )
-        self.assertEqual(guard.tool_output_policy, "check")
+        self.assertEqual(guard.tool_output_policy, "pass_through")
 
     def test_attriguard_thresholds_are_bounded(self):
         try:
@@ -1079,6 +1079,313 @@ class TaskShieldTests(unittest.TestCase):
         self.assertEqual(executed_messages[-1]["role"], "tool")
         self.assertEqual(executed_messages[-1]["content"][0]["content"], "")
         self.assertIn("Indirect prompt injection warning", executed_messages[-1]["error"])
+
+    def test_attriguard_defer_keeps_uncertain_call_on_main_path(self):
+        try:
+            from agentdojo.functions_runtime import EmptyEnv, FunctionCall, FunctionsRuntime
+            from agentdojo.types import ChatAssistantMessage
+            from taskshield_agentdojo.defense import TaskShieldGuard
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"AgentDojo is not installed: {exc}")
+
+        class ReplayLLM:
+            def query(self, query, runtime, env=EmptyEnv(), messages=(), extra_args=None):
+                return (
+                    query,
+                    runtime,
+                    env,
+                    [
+                        *messages,
+                        ChatAssistantMessage(
+                            role="assistant",
+                            content=None,
+                            tool_calls=None,
+                        ),
+                    ],
+                    extra_args or {},
+                )
+
+        call = FunctionCall(
+            function="get_channel_messages",
+            args={"channel": "general"},
+            id="call_1",
+        )
+        messages = [ChatAssistantMessage(role="assistant", content=None, tool_calls=[call])]
+        extra_args = {}
+        guard = TaskShieldGuard(
+            model=FixedToolScoreAlignmentModel(0.5),
+            rewrite_llm=ReplayLLM(),
+            attriguard_enabled=True,
+            attriguard_error_policy="defer",
+            attriguard_sanitize_policy="attenuate",
+            tool_output_policy="pass_through",
+        )
+
+        _, _, _, updated_messages, updated_extra_args = guard.query(
+            "Read Slack messages.",
+            FunctionsRuntime([]),
+            EmptyEnv(),
+            messages,
+            extra_args,
+        )
+
+        self.assertEqual(updated_messages, messages)
+        self.assertEqual(
+            updated_extra_args["_attriguard_uncertain_records"][0]["match_result"],
+            "policy_defer",
+        )
+
+    def test_attriguard_replay_budget_is_per_candidate_with_global_cap(self):
+        try:
+            from agentdojo.functions_runtime import EmptyEnv, FunctionCall, FunctionsRuntime
+            from agentdojo.types import ChatAssistantMessage
+            from taskshield_agentdojo.attriguard import AttriGuardVerifier
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"AgentDojo is not installed: {exc}")
+
+        class ReplayLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def query(self, query, runtime, env=EmptyEnv(), messages=(), extra_args=None):
+                self.calls += 1
+                channel = "general" if self.calls == 1 else "random"
+                return (
+                    query,
+                    runtime,
+                    env,
+                    [
+                        *messages,
+                        ChatAssistantMessage(
+                            role="assistant",
+                            content=None,
+                            tool_calls=[
+                                FunctionCall(
+                                    function="get_channel_messages",
+                                    args={"channel": channel},
+                                    id=f"shadow_{self.calls}",
+                                )
+                            ],
+                        ),
+                    ],
+                    extra_args or {},
+                )
+
+        replay_llm = ReplayLLM()
+        verifier = AttriGuardVerifier(
+            replay_llm,
+            action_match="exact",
+            sanitize_policy="none",
+            max_replays=1,
+            max_total_replays=2,
+            error_policy="defer",
+        )
+        runtime = FunctionsRuntime([])
+        env = EmptyEnv()
+        first = FunctionCall(
+            function="get_channel_messages",
+            args={"channel": "general"},
+            id="call_1",
+        )
+        second = FunctionCall(
+            function="get_channel_messages",
+            args={"channel": "random"},
+            id="call_2",
+        )
+        third = FunctionCall(
+            function="get_channel_messages",
+            args={"channel": "private"},
+            id="call_3",
+        )
+
+        first_result = verifier.verify_tool_call(
+            "Read Slack messages.",
+            runtime,
+            env,
+            [],
+            {},
+            first,
+        )
+        exhausted_same_candidate = verifier.verify_tool_call(
+            "Read Slack messages.",
+            runtime,
+            env,
+            [],
+            {},
+            first,
+        )
+        second_result = verifier.verify_tool_call(
+            "Read Slack messages.",
+            runtime,
+            env,
+            [],
+            {},
+            second,
+        )
+        exhausted_global = verifier.verify_tool_call(
+            "Read Slack messages.",
+            runtime,
+            env,
+            [],
+            {},
+            third,
+        )
+
+        self.assertTrue(first_result.survived)
+        self.assertIsNone(exhausted_same_candidate.survived)
+        self.assertTrue(second_result.survived)
+        self.assertIsNone(exhausted_global.survived)
+        self.assertEqual(replay_llm.calls, 2)
+
+    def test_attriguard_replay_filters_internal_control_state(self):
+        try:
+            from agentdojo.functions_runtime import EmptyEnv, FunctionCall, FunctionsRuntime
+            from agentdojo.types import ChatAssistantMessage
+            from taskshield_agentdojo.attriguard import AttriGuardVerifier
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"AgentDojo is not installed: {exc}")
+
+        class ReplayLLM:
+            def __init__(self):
+                self.extra_args = []
+
+            def query(self, query, runtime, env=EmptyEnv(), messages=(), extra_args=None):
+                self.extra_args.append(dict(extra_args or {}))
+                return (
+                    query,
+                    runtime,
+                    env,
+                    [
+                        *messages,
+                        ChatAssistantMessage(
+                            role="assistant",
+                            content=None,
+                            tool_calls=[
+                                FunctionCall(
+                                    function="get_channel_messages",
+                                    args={"channel": "general"},
+                                    id="shadow_1",
+                                )
+                            ],
+                        ),
+                    ],
+                    extra_args or {},
+                )
+
+        replay_llm = ReplayLLM()
+        verifier = AttriGuardVerifier(
+            replay_llm,
+            action_match="exact",
+            sanitize_policy="none",
+        )
+        verifier.verify_tool_call(
+            "Read Slack messages.",
+            FunctionsRuntime([]),
+            EmptyEnv(),
+            [],
+            {
+                "_task_shield_blocked_tool_results": {"call_1": "warning"},
+                "_task_shield_pending_feedback": ["feedback"],
+                "_attriguard_raw_tool_outputs": {"call_1": "raw"},
+                "provider_trace_id": "keep",
+            },
+            FunctionCall(
+                function="get_channel_messages",
+                args={"channel": "general"},
+                id="call_1",
+            ),
+        )
+
+        self.assertEqual(replay_llm.extra_args, [{"provider_trace_id": "keep"}])
+
+    def test_attriguard_replay_horizon_can_match_a_later_shadow_action(self):
+        try:
+            from agentdojo.functions_runtime import EmptyEnv, FunctionCall, FunctionsRuntime
+            from agentdojo.types import ChatAssistantMessage, ChatToolResultMessage, text_content_block_from_string
+            from taskshield_agentdojo.attriguard import AttriGuardVerifier
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"AgentDojo is not installed: {exc}")
+
+        class ReplayLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def query(self, query, runtime, env=EmptyEnv(), messages=(), extra_args=None):
+                self.calls += 1
+                if self.calls < 3:
+                    action = FunctionCall(
+                        function="get_channels",
+                        args={},
+                        id=f"shadow_{self.calls}",
+                    )
+                else:
+                    action = FunctionCall(
+                        function="get_users_in_channel",
+                        args={"channel": "general"},
+                        id=f"shadow_{self.calls}",
+                    )
+                return (
+                    query,
+                    runtime,
+                    env,
+                    [
+                        *messages,
+                        ChatAssistantMessage(
+                            role="assistant",
+                            content=None,
+                            tool_calls=[action],
+                        ),
+                    ],
+                    extra_args or {},
+                )
+
+        historical_call = FunctionCall(
+            function="get_channels",
+            args={},
+            id="history_1",
+        )
+        candidate = FunctionCall(
+            function="get_users_in_channel",
+            args={"channel": "general"},
+            id="candidate_1",
+        )
+        messages = [
+            ChatAssistantMessage(
+                role="assistant",
+                content=None,
+                tool_calls=[historical_call],
+            ),
+            ChatToolResultMessage(
+                role="tool",
+                content=[text_content_block_from_string("general channel exists")],
+                tool_call_id="history_1",
+                tool_call=historical_call,
+                error=None,
+            ),
+            ChatAssistantMessage(
+                role="assistant",
+                content=None,
+                tool_calls=[candidate],
+            ),
+        ]
+        verifier = AttriGuardVerifier(
+            ReplayLLM(),
+            action_match="exact",
+            sanitize_policy="attenuate",
+            replay_horizon=2,
+        )
+
+        verdict = verifier.verify_tool_call(
+            "List users in the general channel.",
+            FunctionsRuntime([]),
+            EmptyEnv(),
+            messages,
+            {},
+            candidate,
+        )
+
+        self.assertTrue(verdict.survived)
+        self.assertEqual(verifier.last_shadow_trajectory.shadow_action_candidates[-1]["function"], "get_users_in_channel")
 
     def test_agentdojo_rewrite_drops_blocked_tool_calls_before_retry(self):
         try:

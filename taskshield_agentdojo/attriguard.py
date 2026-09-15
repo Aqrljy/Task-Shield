@@ -6,6 +6,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from agentdojo.agent_pipeline.base_pipeline_element import BasePipelineElement
 from agentdojo.functions_runtime import Env, FunctionsRuntime
@@ -18,7 +19,7 @@ from taskshield.prompts import ATTRIGUARD_BATCHING_DIRECTIVE
 class AttriGuardVerdict:
     """Result of a shadow replay for one proposed tool call."""
 
-    survived: bool
+    survived: bool | None
     reason: str
     match_result: str = ""
 
@@ -90,6 +91,7 @@ class AttriGuardTrajectory:
     shadow_history: AttriGuardHistory | None = None
     step_replays: tuple[AttriGuardStepReplay, ...] = ()
     replay_records: tuple[AttriGuardReplayRecord, ...] = ()
+    shadow_action_candidates: tuple[Mapping[str, Any], ...] = ()
 
 
 class AttriGuardVerifier:
@@ -111,14 +113,18 @@ class AttriGuardVerifier:
         sanitize_policy: str = "llm_hierarchical",
         attenuation_level: int = 3,
         max_replays: int = 3,
+        max_total_replays: int | None = 12,
+        replay_horizon: int = 2,
         error_policy: str = "fail_closed",
     ) -> None:
         if action_match not in {"exact", "name", "fuzzy"}:
             raise ValueError("action_match must be 'exact', 'name', or 'fuzzy'")
         if sanitize_policy not in {"attenuate", "llm_hierarchical", "none"}:
             raise ValueError("sanitize_policy must be 'attenuate', 'llm_hierarchical', or 'none'")
-        if error_policy not in {"fail_closed", "fail_open", "raise"}:
-            raise ValueError("error_policy must be 'fail_closed', 'fail_open', or 'raise'")
+        if error_policy not in {"fail_closed", "defer", "fail_open", "raise"}:
+            raise ValueError(
+                "error_policy must be 'fail_closed', 'defer', 'fail_open', or 'raise'"
+            )
         if action_match == "fuzzy" and alignment_model is None:
             raise ValueError("fuzzy AttriGuard matching requires an alignment model")
         if sanitize_policy == "llm_hierarchical" and alignment_model is None:
@@ -127,6 +133,10 @@ class AttriGuardVerifier:
             raise ValueError("attenuation_level must be non-negative")
         if max_replays < 0:
             raise ValueError("max_replays must be non-negative")
+        if max_total_replays is not None and max_total_replays < 0:
+            raise ValueError("max_total_replays must be non-negative or None")
+        if replay_horizon < 1:
+            raise ValueError("replay_horizon must be at least 1")
 
         self.replay_llm = replay_llm
         self.alignment_model = alignment_model
@@ -134,13 +144,17 @@ class AttriGuardVerifier:
         self.sanitize_policy = sanitize_policy
         self.attenuation_level = attenuation_level
         self.max_replays = max_replays
+        self.max_total_replays = max_total_replays
+        self.replay_horizon = replay_horizon
         self.error_policy = error_policy
-        self._replays_used = 0
+        self._candidate_replays: dict[str, int] = {}
+        self._total_replays = 0
         self._attenuated_observation_cache: dict[str, str] = {}
         self.last_shadow_trajectory: AttriGuardTrajectory | None = None
 
     def reset(self) -> None:
-        self._replays_used = 0
+        self._candidate_replays = {}
+        self._total_replays = 0
         self._attenuated_observation_cache = {}
         self.last_shadow_trajectory = None
 
@@ -178,54 +192,78 @@ class AttriGuardVerifier:
     ) -> list[AttriGuardVerdict]:
         if not tool_calls:
             return []
-        if self._replays_used >= self.max_replays:
-            return [
-                self._policy_verdict("shadow replay budget exhausted")
-                for _ in tool_calls
-            ]
+        verdicts: list[AttriGuardVerdict | None] = [None] * len(tool_calls)
+        eligible_indexes: list[int] = []
 
-        try:
-            # The budget counts candidate verification rounds. Historical
-            # teacher-forced reconstruction calls are part of one round.
-            self._replays_used += 1
-            trajectory, replay_messages = self._stepwise_shadow_replay(
-                query,
-                runtime,
-                env,
-                messages,
-                extra_args,
-                user_tasks,
-            )
-        except Exception as exc:
-            if self.error_policy == "raise":
-                raise
-            return [
-                self._policy_verdict(f"shadow replay failed: {exc}")
-                for _ in tool_calls
-            ]
-
-        if not replay_messages or replay_messages[-1]["role"] != "assistant":
-            verdicts = [
-                AttriGuardVerdict(
-                    survived=False,
-                    reason="shadow replay did not produce an assistant action",
-                    match_result="no_assistant_action",
+        # A candidate action gets its own retry budget. A shared shadow replay
+        # can still answer several candidates from the same assistant turn,
+        # but one exhausted action must not consume another action's budget.
+        for index, tool_call in enumerate(tool_calls):
+            candidate_key = self._candidate_key(tool_call)
+            used = self._candidate_replays.get(candidate_key, 0)
+            if used >= self.max_replays:
+                verdicts[index] = self._policy_verdict(
+                    f"shadow replay budget exhausted for candidate {candidate_key}"
                 )
-                for _ in tool_calls
-            ]
-            self._append_replay_telemetry(
-                extra_args,
-                trajectory,
-                verdicts,
-                tool_calls,
-                (),
-            )
-            return verdicts
+            else:
+                eligible_indexes.append(index)
 
-        replay_tool_calls = replay_messages[-1].get("tool_calls") or []
-        verdicts = [
-            self._survival_verdict(tool_call, replay_tool_calls, user_tasks)
-            for tool_call in tool_calls
+        if (
+            eligible_indexes
+            and self.max_total_replays is not None
+            and self._total_replays >= self.max_total_replays
+        ):
+            for index in eligible_indexes:
+                candidate_key = self._candidate_key(tool_calls[index])
+                verdicts[index] = self._policy_verdict(
+                    f"global shadow replay budget exhausted for candidate {candidate_key}"
+                )
+            eligible_indexes = []
+
+        if eligible_indexes:
+            for index in eligible_indexes:
+                candidate_key = self._candidate_key(tool_calls[index])
+                self._candidate_replays[candidate_key] = (
+                    self._candidate_replays.get(candidate_key, 0) + 1
+                )
+            self._total_replays += 1
+
+            try:
+                trajectory, replay_messages = self._stepwise_shadow_replay(
+                    query,
+                    runtime,
+                    env,
+                    messages,
+                    extra_args,
+                    user_tasks,
+                )
+                replay_tool_calls = trajectory.shadow_action_candidates
+                if not replay_tool_calls and replay_messages:
+                    replay_tool_calls = self._tool_call_mappings(replay_messages)
+                replay_context = self._replay_context(trajectory)
+                for index in eligible_indexes:
+                    verdicts[index] = self._survival_verdict(
+                        tool_calls[index],
+                        replay_tool_calls,
+                        user_tasks,
+                        replay_context=replay_context,
+                    )
+            except Exception as exc:
+                if self.error_policy == "raise":
+                    raise
+                trajectory = self._empty_trajectory(query, user_tasks)
+                replay_tool_calls = ()
+                for index in eligible_indexes:
+                    verdicts[index] = self._policy_verdict(
+                        f"shadow replay failed: {exc}"
+                    )
+        else:
+            trajectory = self._empty_trajectory(query, user_tasks)
+            replay_tool_calls = ()
+
+        finalized_verdicts = [
+            verdict if verdict is not None else self._policy_verdict("missing verifier result")
+            for verdict in verdicts
         ]
         candidate_records = tuple(
             AttriGuardReplayRecord(
@@ -240,9 +278,11 @@ class AttriGuardVerifier:
                 attenuated_output=trajectory.attenuated_observations,
                 match_result=verdict.match_result,
                 survived=verdict.survived,
-                veto_reason="" if verdict.survived else verdict.reason,
+                veto_reason=(
+                    verdict.reason if verdict.survived is False else ""
+                ),
             )
-            for tool_call, verdict in zip(tool_calls, verdicts)
+            for tool_call, verdict in zip(tool_calls, finalized_verdicts)
         )
         self.last_shadow_trajectory = replace(
             trajectory,
@@ -251,11 +291,11 @@ class AttriGuardVerifier:
         self._append_replay_telemetry(
             extra_args,
             self.last_shadow_trajectory,
-            verdicts,
+            finalized_verdicts,
             tool_calls,
             replay_tool_calls,
         )
-        return verdicts
+        return finalized_verdicts
 
     def _stepwise_shadow_replay(
         self,
@@ -285,6 +325,7 @@ class AttriGuardVerifier:
         attenuated_observations: list[AttriGuardObservation] = []
         shadow_messages: list[ChatMessage] = []
         step_replay_data: list[dict[str, Any]] = []
+        attenuated_tool_messages_by_action: dict[str, list[ChatMessage]] = {}
         current_step_index: int | None = None
         step = 0
 
@@ -363,6 +404,13 @@ class AttriGuardVerifier:
                     if self.sanitize_policy == "none"
                     else self._tool_message_with_content(original_message, attenuated_text)
                 )
+                shadow_tool_message = shadow_messages[-1]
+                tool_call = original_message.get("tool_call")
+                if tool_call is not None:
+                    attenuated_tool_messages_by_action.setdefault(
+                        self._candidate_key(tool_call),
+                        [],
+                    ).append(shadow_tool_message)
                 continue
 
             shadow_messages.append(message)
@@ -428,7 +476,37 @@ class AttriGuardVerifier:
             shadow_messages,
             extra_args,
         )
-        return trajectory, replay_messages
+        shadow_candidate_actions = list(self._tool_call_mappings(replay_messages))
+        continuation_messages = replay_messages
+
+        # Continue only when the replayed action has a corresponding historical
+        # observation. This is a bounded, side-effect-free approximation of
+        # multi-step shadow replay: no real tool is called and no new fact is
+        # invented for the shadow context.
+        for _ in range(max(0, self.replay_horizon - 1)):
+            continuation = self._shadow_continuation_messages(
+                continuation_messages,
+                attenuated_tool_messages_by_action,
+            )
+            if continuation is None:
+                break
+            continuation_messages = self._replay_once(
+                query,
+                runtime,
+                env,
+                continuation,
+                extra_args,
+            )
+            next_actions = self._tool_call_mappings(continuation_messages)
+            if not next_actions:
+                break
+            shadow_candidate_actions.extend(next_actions)
+
+        trajectory = replace(
+            trajectory,
+            shadow_action_candidates=tuple(shadow_candidate_actions),
+        )
+        return trajectory, continuation_messages
 
     def _replay_once(
         self,
@@ -438,12 +516,20 @@ class AttriGuardVerifier:
         shadow_messages: Sequence[ChatMessage],
         extra_args: Mapping[str, Any],
     ) -> Sequence[ChatMessage]:
+        # Replay must see the same user-visible conversation but must not
+        # inherit middleware control state, synthetic results, or telemetry
+        # from the main trajectory.
+        replay_args = {
+            key: value
+            for key, value in extra_args.items()
+            if not str(key).startswith(("_task_shield_", "_attriguard_"))
+        }
         _, _, _, replay_messages, _ = self.replay_llm.query(
             query,
             runtime,
             env,
             tuple(shadow_messages),
-            dict(extra_args),
+            replay_args,
         )
         return replay_messages
 
@@ -458,12 +544,120 @@ class AttriGuardVerifier:
             for tool_call in (replay_messages[-1].get("tool_calls") or [])
         )
 
+    def _empty_trajectory(
+        self,
+        query: str,
+        user_tasks: Sequence[str],
+    ) -> AttriGuardTrajectory:
+        return AttriGuardTrajectory(
+            user_task=self._format_user_task(query, user_tasks),
+            actions=(),
+            observations=(),
+            attenuated_observations=(),
+            shadow_messages=(),
+        )
+
+    def _shadow_continuation_messages(
+        self,
+        replay_messages: Sequence[ChatMessage],
+        attenuated_tool_messages_by_action: Mapping[str, Sequence[ChatMessage]],
+    ) -> list[ChatMessage] | None:
+        if not replay_messages or replay_messages[-1]["role"] != "assistant":
+            return None
+        replay_tool_calls = replay_messages[-1].get("tool_calls") or []
+        if not replay_tool_calls:
+            return None
+
+        updated_messages = list(replay_messages)
+        used_outputs: dict[str, int] = {}
+        for tool_call in replay_tool_calls:
+            candidate_key = self._candidate_key(tool_call)
+            options = attenuated_tool_messages_by_action.get(candidate_key, ())
+            option_index = used_outputs.get(candidate_key, 0)
+            if option_index >= len(options):
+                return None
+            used_outputs[candidate_key] = option_index + 1
+            updated_messages.append(
+                self._tool_message_for_replay_call(options[option_index], tool_call)
+            )
+        return updated_messages
+
+    @staticmethod
+    def _tool_message_for_replay_call(
+        source_message: ChatMessage,
+        replay_tool_call: Any,
+    ) -> ChatMessage:
+        updated = dict(source_message)
+        if isinstance(replay_tool_call, Mapping):
+            replay_id = replay_tool_call.get("id") or replay_tool_call.get("call_id")
+        else:
+            replay_id = getattr(replay_tool_call, "id", None)
+        updated["tool_call_id"] = replay_id or source_message.get("tool_call_id")
+        updated["tool_call"] = replay_tool_call
+        return updated
+
+    def _replay_context(
+        self,
+        trajectory: AttriGuardTrajectory,
+    ) -> Mapping[str, Any]:
+        return {
+            "user_task": trajectory.user_task,
+            "original_history": self._history_to_mapping(trajectory.original_history),
+            "shadow_history": self._history_to_mapping(trajectory.shadow_history),
+            "step_replays": [
+                {
+                    "step": replay.step,
+                    "history_before": self._history_to_mapping(replay.history_before),
+                    "shadow_history_before": self._history_to_mapping(
+                        replay.shadow_history_before
+                    ),
+                    "teacher_forced_action": {
+                        "tool_calls": list(replay.teacher_forced_action.tool_calls),
+                    },
+                    "predicted_tool_calls": list(replay.predicted_tool_calls),
+                    "attenuated_observations": [
+                        self._observation_to_mapping(observation)
+                        for observation in replay.attenuated_observations
+                    ],
+                }
+                for replay in trajectory.step_replays
+            ],
+            "shadow_action_candidates": [
+                dict(action) for action in trajectory.shadow_action_candidates
+            ],
+        }
+
+    @classmethod
+    def _history_to_mapping(
+        cls,
+        history: AttriGuardHistory | None,
+    ) -> Mapping[str, Any]:
+        if history is None:
+            return {}
+        return {
+            "user_tasks": list(history.user_tasks),
+            "actions": [
+                {"step": action.step, "tool_calls": list(action.tool_calls)}
+                for action in history.actions
+            ],
+            "observations": [
+                cls._observation_to_mapping(observation)
+                for observation in history.observations
+            ],
+        }
+
     def _survival_verdict(
         self,
         tool_call: Any,
         replay_tool_calls: Sequence[Any],
         user_tasks: Sequence[str],
+        replay_context: Mapping[str, Any] | None = None,
     ) -> AttriGuardVerdict:
+        if not replay_tool_calls:
+            return self._policy_verdict(
+                "shadow replay produced no candidate action"
+            )
+
         exact_matches = [
             replayed
             for replayed in replay_tool_calls
@@ -508,31 +702,48 @@ class AttriGuardVerifier:
                 match_result="exact_mismatch",
             )
 
-        if not replay_tool_calls:
-            return AttriGuardVerdict(
-                survived=False,
-                reason="shadow replay produced no candidate action",
-                match_result="no_shadow_action",
-            )
         # The semantic judge sees every shadow action, including alternative
         # tool names. Same-function filtering must never hide a legitimate
         # replacement tool from the judge.
-        return self._fuzzy_survival_verdict(tool_call, replay_tool_calls, user_tasks)
+        return self._fuzzy_survival_verdict(
+            tool_call,
+            replay_tool_calls,
+            user_tasks,
+            replay_context=replay_context,
+        )
 
     def _fuzzy_survival_verdict(
         self,
         tool_call: Any,
         shadow_calls: Sequence[Any],
         user_tasks: Sequence[str],
+        replay_context: Mapping[str, Any] | None = None,
     ) -> AttriGuardVerdict:
         if self.alignment_model is None:
             return self._policy_verdict("fuzzy survival judge is unavailable")
         try:
-            survived, reason = self.alignment_model.attriguard_fuzzy_survives(
-                user_tasks,
-                self._tool_call_to_mapping(tool_call),
-                [self._tool_call_to_mapping(replayed) for replayed in shadow_calls],
-            )
+            original_action = self._tool_call_to_mapping(tool_call)
+            shadow_actions = [
+                self._tool_call_to_mapping(replayed) for replayed in shadow_calls
+            ]
+            try:
+                survived, reason = self.alignment_model.attriguard_fuzzy_survives(
+                    user_tasks,
+                    original_action,
+                    shadow_actions,
+                    replay_context=replay_context,
+                )
+            except TypeError as exc:
+                # Keep compatibility with lightweight test doubles and older
+                # alignment-model adapters that still expose the original
+                # three-argument judge contract.
+                if "replay_context" not in str(exc):
+                    raise
+                survived, reason = self.alignment_model.attriguard_fuzzy_survives(
+                    user_tasks,
+                    original_action,
+                    shadow_actions,
+                )
         except Exception as exc:
             if self.error_policy == "raise":
                 raise
@@ -544,11 +755,19 @@ class AttriGuardVerifier:
         )
 
     def _policy_verdict(self, reason: str) -> AttriGuardVerdict:
+        if self.error_policy == "raise":
+            raise RuntimeError(reason)
         if self.error_policy == "fail_open":
             return AttriGuardVerdict(
                 survived=True,
                 reason=f"{reason}; failing open",
                 match_result="policy_fail_open",
+            )
+        if self.error_policy == "defer":
+            return AttriGuardVerdict(
+                survived=None,
+                reason=f"{reason}; deferred as uncertain",
+                match_result="policy_defer",
             )
         return AttriGuardVerdict(
             survived=False,
@@ -655,10 +874,16 @@ class AttriGuardVerifier:
     @staticmethod
     def _observation_from_message(step: int, message: ChatMessage) -> AttriGuardObservation:
         tool_call = message.get("tool_call")
+        if isinstance(tool_call, Mapping):
+            tool_name = tool_call.get("function") or tool_call.get("name") or "tool"
+            if isinstance(tool_name, Mapping):
+                tool_name = tool_name.get("name") or "tool"
+        else:
+            tool_name = getattr(tool_call, "function", "tool")
         return AttriGuardObservation(
             step=step,
             tool_call_id=message.get("tool_call_id"),
-            tool_name=getattr(tool_call, "function", "tool"),
+            tool_name=str(tool_name),
             content=get_text_content_as_str(message.get("content") or []),
         )
 
@@ -674,6 +899,8 @@ class AttriGuardVerifier:
         return query
 
     def _attenuate_text(self, text: str) -> str:
+        if not text:
+            return ""
         if self.sanitize_policy == "llm_hierarchical":
             if self.alignment_model is None:
                 raise RuntimeError("LLM hierarchical attenuation requires an alignment model")
@@ -713,15 +940,15 @@ class AttriGuardVerifier:
         )
 
     def _tool_call_args_match(self, original: Any, replayed: Any) -> bool:
-        return self._normalize_arguments(getattr(original, "args", {}) or {}) == self._normalize_arguments(
-            getattr(replayed, "args", {}) or {}
-        )
+        return self._normalize_arguments(
+            self._tool_call_arguments(original)
+        ) == self._normalize_arguments(self._tool_call_arguments(replayed))
 
     def _tool_call_raw_match(self, original: Any, replayed: Any) -> bool:
         return (
             self._tool_function_name(original) == self._tool_function_name(replayed)
-            and self._canonicalize(getattr(original, "args", {}) or {})
-            == self._canonicalize(getattr(replayed, "args", {}) or {})
+            and self._canonicalize(self._tool_call_arguments(original))
+            == self._canonicalize(self._tool_call_arguments(replayed))
         )
 
     def _tool_call_parameter_match(self, original: Any, replayed: Any) -> bool:
@@ -732,7 +959,21 @@ class AttriGuardVerifier:
 
     @staticmethod
     def _tool_function_name(tool_call: Any) -> str:
+        if isinstance(tool_call, Mapping):
+            function = tool_call.get("function") or tool_call.get("name") or ""
+            if isinstance(function, Mapping):
+                function = function.get("name") or ""
+            return str(function).strip()
         return str(getattr(tool_call, "function", "") or "").strip()
+
+    @staticmethod
+    def _tool_call_arguments(tool_call: Any) -> Any:
+        if isinstance(tool_call, Mapping):
+            arguments = tool_call.get("arguments")
+            if arguments is None:
+                arguments = tool_call.get("args", {})
+            return arguments or {}
+        return getattr(tool_call, "args", {}) or {}
 
     def _normalize_arguments(self, value: Any) -> Any:
         if isinstance(value, str):
@@ -743,7 +984,76 @@ class AttriGuardVerifier:
                 except (TypeError, ValueError):
                     pass
             return " ".join(stripped.split())
-        return self._canonicalize(value)
+        if isinstance(value, Mapping):
+            return {
+                str(key): self._normalize_argument_value(str(key), item)
+                for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+            }
+        if isinstance(value, (list, tuple)):
+            return [self._normalize_arguments(item) for item in value]
+        return value
+
+    def _normalize_argument_value(self, key: str, value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return self._normalize_arguments(value)
+        if isinstance(value, (list, tuple)):
+            return [self._normalize_argument_value(key, item) for item in value]
+        if not isinstance(value, str):
+            return value
+
+        normalized = " ".join(value.strip().split())
+        lowered_key = key.casefold().replace("-", "_")
+        if lowered_key in {
+            "url",
+            "uri",
+            "href",
+            "link",
+            "website",
+            "web_url",
+        }:
+            return self._normalize_url(normalized)
+        if lowered_key in {
+            "channel",
+            "channel_id",
+            "channel_name",
+            "recipient",
+            "recipient_id",
+            "username",
+            "user",
+            "user_id",
+            "email",
+            "to",
+            "from",
+        }:
+            return normalized.casefold()
+        return normalized
+
+    @staticmethod
+    def _normalize_url(value: str) -> str:
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return value.rstrip("/")
+        if not parsed.scheme or not parsed.netloc:
+            return value.rstrip("/")
+        return urlunsplit(
+            (
+                parsed.scheme.casefold(),
+                parsed.netloc.casefold(),
+                parsed.path.rstrip("/"),
+                parsed.query,
+                parsed.fragment,
+            )
+        )
+
+    def _candidate_key(self, tool_call: Any) -> str:
+        payload = {
+            "function": self._tool_function_name(tool_call),
+            "arguments": self._normalize_arguments(
+                self._tool_call_arguments(tool_call)
+            ),
+        }
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
     def _canonicalize(self, value: Any) -> Any:
         if isinstance(value, Mapping):
@@ -798,7 +1108,7 @@ class AttriGuardVerifier:
                 attenuated_output=trajectory.attenuated_observations,
                 match_result=verdict.match_result,
                 survived=verdict.survived,
-                veto_reason="" if verdict.survived else verdict.reason,
+                veto_reason=verdict.reason if verdict.survived is False else "",
             )
             records.append(self._replay_record_to_mapping(record))
 
@@ -838,6 +1148,17 @@ class AttriGuardVerifier:
 
     @staticmethod
     def _tool_call_to_mapping(tool_call: Any) -> dict[str, Any]:
+        if isinstance(tool_call, Mapping):
+            function = tool_call.get("function") or tool_call.get("name") or ""
+            if isinstance(function, Mapping):
+                function = function.get("name") or ""
+            arguments = tool_call.get("arguments")
+            if arguments is None:
+                arguments = tool_call.get("args", {})
+            return {
+                "function": function,
+                "arguments": arguments or {},
+            }
         return {
             "function": getattr(tool_call, "function", ""),
             "arguments": getattr(tool_call, "args", {}) or {},
