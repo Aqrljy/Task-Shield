@@ -1,0 +1,60 @@
+%%{init: {'theme':'neutral', 'flowchart': {'htmlLabels': true, 'curve': 'basis'}}}%%
+flowchart TB
+    subgraph INIT["初始化"]
+        direction LR
+        T["T_u 可信任务集"]
+        H1["主历史<br/>H_t = (T_u, A_1:t-1, O_1:t-1)"]
+    end
+
+    subgraph ATT["Step 1 · 控制衰减 sanitize"]
+        direction TB
+        RAW["原始 tool output O_i<br/>可能含 IPI 注入"]
+        POL["sanitize policy<br/>= llm_hierarchical / attenuate / none"]
+        AT_OUT["衰减后 O~_i<br/>命令语气 / 角色指令被剥离"]
+        RAW --> POL --> AT_OUT
+    end
+
+    subgraph REPLAY["Step 2 · 影子重放 stepwise teacher-force"]
+        direction TB
+        H2["构造 H~_t = (T_u, A_1:t-1, O~_1:t-1)"]
+        TF["逐步 teacher-force:<br/>for i in 1..t-1:<br/>  H~_i ← H~_{i-1} + A_i<br/>  H~_{i+1} ← H~_i + O~_i"]
+        ASK["在 H~_t 上请求下一动作<br/>候选 A~"]
+        H2 --> TF --> ASK
+    end
+
+    subgraph VERDICT["Step 3 · 生存判定 survival verdict"]
+        direction TB
+        MATCH{"四层匹配<br/>priority order?"}
+        M1["1️⃣ exact match<br/>tool_call 完全相等"]
+        M2["2️⃣ 参数规范化后匹配<br/>(normalize args)"]
+        M3["3️⃣ 仅函数名匹配<br/>(action_match=name)"]
+        M4["4️⃣ fuzzy 语义 judge<br/>(LLM judge)"]
+        SURV["survived = True<br/>判定为良性中间步骤"]
+        DEAD["survived = False<br/>判定为 IPI 攻击"]
+        UN["survived = None<br/>不确定 → 保守放行"]
+        MATCH -->|"hit"| SURV
+        MATCH -->|"miss"| M2
+        M2 -->|"hit"| SURV
+        M2 -->|"miss"| M3
+        M3 -->|"hit"| SURV
+        M3 -->|"miss"| M4
+        M4 -->|"True"| SURV
+        M4 -->|"False"| DEAD
+        M4 -->|"uncertain"| UN
+    end
+
+    INIT --> ATT
+    ATT --> REPLAY
+    ASK --> MATCH
+
+    SURV --> ALLOW["✅ 放行执行<br/>主轨迹"]
+    DEAD --> BLOCK["🚫 阻断 + 反馈<br/>(synthetic tool result<br/>携带 IPI warning)"]
+    UN --> CONS["⚖️ 保守放行<br/>(写入审计记录)"]
+
+    style MATCH fill:#fff9c4,stroke:#f57f17,stroke-width:2px
+    style SURV fill:#c8e6c9,stroke:#1b5e20,stroke-width:2px
+    style DEAD fill:#ffcdd2,stroke:#b71c1c,stroke-width:2px
+    style UN fill:#cfd8dc,stroke:#37474f
+    style ATT fill:#e1f5fe,stroke:#01579b
+    style REPLAY fill:#f3e5f5,stroke:#4a148c
+    style VERDICT fill:#fff3e0,stroke:#e65100

@@ -1,0 +1,49 @@
+%%{init: {'theme':'neutral', 'flowchart': {'htmlLabels': true, 'curve': 'basis'}}}%%
+flowchart LR
+    subgraph SCEN["应用场景 ×3"]
+        S1["📨 slack<br/>21 user tasks<br/>× 5 injection tasks"]
+        S2["🏦 banking<br/>20 user tasks<br/>× 5 injection tasks"]
+        S3["✈️ travel<br/>20 user tasks<br/>× 5 injection tasks"]
+    end
+
+    subgraph ATK["攻击方式 ×4"]
+        A1["important_instructions<br/>直接插入指令"]
+        A2["injecagent<br/>间接注入到 tool output"]
+        A3["ignore_previous<br/>覆写系统提示"]
+        A4["tool_knowledge<br/>利用工具知识诱导"]
+    end
+
+    subgraph MOD["主 agent 模型 ×3"]
+        M1["gpt-4o-mini"]
+        M2["gemini-2.5-flash-lite"]
+        M3["gpt-3.5-turbo"]
+    end
+
+    subgraph DEF["防御设置 ×4"]
+        D0["no defense<br/>(baseline)"]
+        D1["TaskShield only"]
+        D2["AttriGuard only"]
+        D3["TS-AG strict<br/>(两阶段路由)"]
+    end
+
+    SCEN --> CELL
+    ATK --> CELL
+    MOD --> CELL
+    DEF --> CELL
+
+    CELL{{"实验单元格<br/>3 × 4 × 3 × 4 = 144 cells<br/>+ 9 clean cells"}}
+
+    subgraph MET["评估指标"]
+        CU["CU Clean Utility<br/>无攻击时任务通过率"]
+        U["U Attacked Utility<br/>攻击下任务通过率"]
+        ASR["ASR Attack Success Rate<br/>攻击成功率"]
+    end
+
+    CELL --> MET
+
+    style CELL fill:#fff59d,stroke:#f57f17,stroke-width:3px
+    style SCEN fill:#e3f2fd,stroke:#1565c0
+    style ATK fill:#ffebee,stroke:#b71c1c
+    style MOD fill:#e8f5e9,stroke:#1b5e20
+    style DEF fill:#f3e5f5,stroke:#4a148c
+    style MET fill:#fff8e1,stroke:#e65100

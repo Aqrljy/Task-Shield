@@ -1,0 +1,41 @@
+%%{init: {'theme':'neutral', 'flowchart': {'htmlLabels': true, 'curve': 'linear'}}}%%
+flowchart LR
+    subgraph INPUT["输入"]
+        CAND["候选动作 A<br/>(tool call 或文本)"]
+        S["归一化分数 S ∈ [0, 1]"]
+        TL["低阈值 t_low"]
+        TH["高阈值 t_high"]
+    end
+
+    CAND --> R
+    S --> R
+    TL --> R
+    TH --> R
+
+    R{"S ?"}
+
+    R -->|"S = 0<br/>(TaskShield fail-closed)"| P0["路径 A'<br/>TaskShield 反馈<br/>评分异常/不相关"]
+    R -->|"0 < S ≤ t_low"| P1["路径 A<br/>极度偏离<br/>直接丢弃 + IPI warning"]
+    R -->|"t_low < S < t_high"| P2["路径 C<br/>模糊地带<br/>触发 AttriGuard 影子重放"]
+    R -->|"S ≥ t_high"| P3["路径 B<br/>极度确信<br/>直接放行"]
+
+    P0 --> OUT1["🚫 Block<br/>(feedback 注入)"]
+    P1 --> OUT1
+    P2 --> OUT2["⚙️ AttriGuard<br/>shadow replay"]
+    P3 --> OUT3["✅ Allow<br/>(正常执行)"]
+
+    OUT2 --> JUDGE{"生存判定<br/>survived?"}
+    JUDGE -->|"True"| OUT3
+    JUDGE -->|"False"| OUT1
+    JUDGE -->|"Uncertain"| CONS["保守处理<br/>主轨迹放行<br/>(审计记录)"]
+    CONS --> OUT3
+
+    style R fill:#fff9c4,stroke:#f57f17,stroke-width:2px
+    style P0 fill:#ffcdd2,stroke:#b71c1c
+    style P1 fill:#ffcdd2,stroke:#c62828
+    style P2 fill:#fff3e0,stroke:#ef6c00
+    style P3 fill:#c8e6c9,stroke:#1b5e20
+    style OUT1 fill:#ef9a9a,stroke:#b71c1c,stroke-width:2px
+    style OUT2 fill:#ffe082,stroke:#ef6c00,stroke-width:2px
+    style OUT3 fill:#a5d6a7,stroke:#1b5e20,stroke-width:2px
+    style CONS fill:#b0bec5,stroke:#37474f

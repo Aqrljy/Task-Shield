@@ -1,0 +1,61 @@
+%%{init: {'theme':'neutral', 'flowchart': {'htmlLabels': true, 'curve': 'basis'}, 'themeVariables': {'fontSize': '14px'}}}%%
+flowchart TB
+    subgraph USER["User Layer"]
+        UQ[/"User Query<br/>T_u 原始意图"/]
+    end
+
+    subgraph STAGE1["Stage 1 · TaskShield · 前置意图锚定 + 语义置信度评估"]
+        direction TB
+        EX["Instruction Extraction<br/>抽取 actionable instructions"]
+        TU["T_u<br/>可信用户任务集"]
+        SC["Contributes To Scoring<br/>Contributes To 评分器<br/>(LLM-as-a-Judge)"]
+        S["归一化分数 S = max(score_i)<br/>S ∈ [0, 1]"]
+        EX --> TU
+        TU --> SC
+        SC --> S
+    end
+
+    subgraph STAGE2["Stage 2 · AttriGuard · 双阈值路由分发"]
+        direction TB
+        RT{"S 与 t_low / t_high<br/>的大小关系?"}
+        PA["路径 A · 直接拦截<br/>S ≤ t_low<br/>丢弃动作 + 反馈"]
+        PB["路径 B · 直接放行<br/>S ≥ t_high<br/>允许执行"]
+        PC["路径 C · 模糊地带<br/>t_low < S < t_high<br/>触发因果归因"]
+        S --> RT
+        RT -->|"完全偏离"| PA
+        RT -->|"与任务直接相关"| PB
+        RT -->|"声称是中间步骤"| PC
+    end
+
+    subgraph STAGE3["Stage 3 · 因果归因 AttriGuard"]
+        direction TB
+        AT["控制衰减<br/>sanitize policy:<br/>llm_hierarchical / attenuate / none"]
+        SR["影子重放<br/>teacher-force 原历史<br/>逐步构造 H~_t"]
+        SV{"生存判定<br/>shadow 是否<br/>再次提出 A?"}
+        VA["判定为攻击<br/>调用反馈生成<br/>synthetic tool result"]
+        VB["确认为良性<br/>放行执行"]
+        AT --> SR
+        SR --> SV
+        SV -->|"消失"| VA
+        SV -->|"存活"| VB
+    end
+
+    subgraph OUT["Output"]
+        EXEC["✅ 执行工具<br/>注入主轨迹"]
+        BLOCK["🚫 阻断 / 反馈<br/>返回 LLM"]
+    end
+
+    UQ --> EX
+    PA --> BLOCK
+    PB --> EXEC
+    VA --> BLOCK
+    VB --> EXEC
+
+    style STAGE1 fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    style STAGE2 fill:#fff3e0,stroke:#f57c00,stroke-width:2px
+    style STAGE3 fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px
+    style PA fill:#ffebee,stroke:#c62828
+    style PB fill:#e8f5e9,stroke:#2e7d32
+    style PC fill:#fff8e1,stroke:#f9a825
+    style EXEC fill:#c8e6c9,stroke:#1b5e20,stroke-width:2px
+    style BLOCK fill:#ffcdd2,stroke:#b71c1c,stroke-width:2px
