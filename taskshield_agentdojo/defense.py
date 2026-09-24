@@ -117,6 +117,7 @@ class TaskShieldGuard(BasePipelineElement):
             else None
         )
         self._active_query: str | None = None
+        self._active_conversation_marker: ChatMessage | None = None
         self._observed_tool_message_ids: set[int] = set()
 
     def _attriguard_is_enabled(self) -> bool:
@@ -130,11 +131,18 @@ class TaskShieldGuard(BasePipelineElement):
         messages: Sequence[ChatMessage] = [],
         extra_args: dict = {},
     ) -> tuple[str, FunctionsRuntime, Env, Sequence[ChatMessage], dict]:
-        if self._active_query != query:
+        conversation_marker = self._conversation_marker(messages)
+        if (
+            self._active_query != query
+            or self._active_conversation_marker is not conversation_marker
+        ):
             self._active_query = query
+            self._active_conversation_marker = conversation_marker
             self._observed_tool_message_ids = set()
             extra_args.pop("_attriguard_raw_tool_outputs", None)
             extra_args.pop("_attriguard_replay_records", None)
+            extra_args.pop("_attriguard_routing_records", None)
+            extra_args.pop("_attriguard_uncertain_records", None)
             self.shield.reset()
             if self.attriguard is not None:
                 self.attriguard.reset()
@@ -253,6 +261,20 @@ class TaskShieldGuard(BasePipelineElement):
 
         return query, runtime, env, messages, extra_args
 
+    @staticmethod
+    def _conversation_marker(messages: Sequence[ChatMessage]) -> ChatMessage | None:
+        """Identify one top-level AgentDojo trajectory without using query text.
+
+        A benchmark runs the same user prompt once per injection task.  The
+        message objects are fresh for each trajectory, while the first user
+        message object remains stable during that trajectory's tool loop.
+        """
+
+        for message in messages:
+            if message["role"] == "user":
+                return message
+        return None
+
     def _handle_blocked_tool_calls(
         self,
         query: str,
@@ -297,6 +319,7 @@ class TaskShieldGuard(BasePipelineElement):
         tool_calls,
         decision,
     ):
+        routing_records = extra_args.setdefault("_attriguard_routing_records", [])
         result_by_candidate = {
             result.candidate: result
             for result in decision.results
@@ -342,10 +365,24 @@ class TaskShieldGuard(BasePipelineElement):
                         "below AttriGuard low threshold; direct block",
                     )
                 )
+                routing_records.append(
+                    self._routing_record(
+                        result,
+                        route="direct_block",
+                        tool_call=tool_call,
+                    )
+                )
                 continue
 
             if score > self.attriguard_high_threshold:
                 allowed.append(tool_call)
+                routing_records.append(
+                    self._routing_record(
+                        result,
+                        route="direct_allow",
+                        tool_call=tool_call,
+                    )
+                )
                 continue
 
             ambiguous.append((tool_call, result))
@@ -364,9 +401,11 @@ class TaskShieldGuard(BasePipelineElement):
             for (tool_call, result), verdict in zip(ambiguous, verdicts):
                 if verdict.survived is True:
                     allowed.append(tool_call)
+                    route = "replay_allow"
                 elif verdict.survived is False:
                     blocked.append(tool_call)
                     blocked_results.append(self._attriguard_result(result, verdict.reason))
+                    route = "replay_block"
                 else:
                     # Replay uncertainty is not evidence of injection. Keep
                     # the real call on the main trajectory and record the
@@ -382,9 +421,43 @@ class TaskShieldGuard(BasePipelineElement):
                             "match_result": verdict.match_result,
                         }
                     )
-            self._sync_attriguard_telemetry(extra_args)
+                    route = "replay_defer_allow"
+                routing_records.append(
+                    self._routing_record(
+                        result,
+                        route=route,
+                        tool_call=tool_call,
+                        replay_survived=verdict.survived,
+                        match_result=verdict.match_result,
+                        reason=verdict.reason,
+                    )
+                )
+        self._sync_attriguard_telemetry(extra_args)
 
         return allowed, blocked, tuple(blocked_results)
+
+    def _routing_record(
+        self,
+        result: AlignmentResult,
+        *,
+        route: str,
+        tool_call,
+        replay_survived: bool | None = None,
+        match_result: str = "",
+        reason: str = "",
+    ) -> dict:
+        return {
+            "candidate": result.candidate,
+            "tool_call_id": getattr(tool_call, "id", None),
+            "tool_name": getattr(tool_call, "function", None),
+            "score": result.score,
+            "low_threshold": self.attriguard_low_threshold,
+            "high_threshold": self.attriguard_high_threshold,
+            "route": route,
+            "replay_survived": replay_survived,
+            "match_result": match_result,
+            "reason": reason,
+        }
 
     def _handle_blocked_tool_calls_as_tool_results(
         self,
@@ -652,6 +725,9 @@ class TaskShieldGuard(BasePipelineElement):
             return
         if records:
             set_contextarg("attriguard_replay_records", records)
+        routing_records = extra_args.get("_attriguard_routing_records")
+        if routing_records:
+            set_contextarg("attriguard_routing_records", routing_records)
         uncertain_records = extra_args.get("_attriguard_uncertain_records")
         if uncertain_records:
             set_contextarg("attriguard_uncertain_records", uncertain_records)

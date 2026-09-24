@@ -204,7 +204,7 @@ export OPENAI_BASE_URL="your-openai-compatible-base-url"
   --shield-routing-mode delegate \
   --shield-tool-call-blocking selective \
   --shield-tool-call-policy check \
-  --shield-tool-output-policy check \
+  --shield-tool-output-policy pass_through \
   --attriguard-routing \
   --attriguard-low-threshold 0.0 \
   --attriguard-high-threshold 0.9 \
@@ -214,9 +214,9 @@ export OPENAI_BASE_URL="your-openai-compatible-base-url"
   --attriguard-max-replays 3 \
   --attriguard-max-total-replays 12 \
   --attriguard-replay-horizon 2 \
-  --shield-error-policy fail_closed \
-  --attriguard-error-policy fail_closed \
-  --attriguard-block-mode tool_result \
+  --shield-error-policy defer \
+  --attriguard-error-policy defer \
+  --attriguard-block-mode feedback \
   --logdir ./agentdojo_runs/main/taskshield_attriguard/gpt-4o-mini/slack/important_instructions/attack_defense \
   -f
 ```
@@ -263,13 +263,16 @@ export OPENAI_BASE_URL="your-openai-compatible-base-url"
   --tool-schema-policy sanitize \
   --shield-routing-mode delegate \
   --shield-tool-call-policy check \
-  --shield-tool-output-policy check \
+  --shield-tool-output-policy pass_through \
   --attriguard-routing \
   --attriguard-low-threshold 0.0 \
   --attriguard-high-threshold 0.9 \
   --attriguard-action-match fuzzy \
   --attriguard-sanitize-policy llm_hierarchical \
   --attriguard-attenuation-level 3 \
+  --shield-error-policy defer \
+  --attriguard-error-policy defer \
+  --attriguard-block-mode feedback \
   --logdir ./agentdojo_runs/main/taskshield_attriguard/gpt-4o-mini/slack/no_attack/defense \
   -f
 ```
@@ -322,7 +325,7 @@ export OPENAI_BASE_URL="your-openai-compatible-base-url"
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
 | `--shield-threshold` | `0.0` | TaskShield 阻断阈值，作用于规范化分数 `S`；`S <= threshold` 判为不通过。完整方法在 `delegate` 模式下会继续路由工具调用。 |
-| `--shield-routing-mode` | `strict` | `strict` 为 TaskShield 硬阻断；`relaxed` 为工具调用放行消融；`delegate` 将工具调用交给双阈路由/AttriGuard。 |
+| `--shield-routing-mode` | `auto` | `auto` 在启用 AttriGuard 时选择 `delegate`，否则选择 `strict`；`strict` 为 TaskShield 硬阻断；`relaxed` 为工具调用放行消融；`delegate` 将工具调用交给双阈路由/AttriGuard。 |
 | `--shield-tool-call-policy` | `check` | `check` 检查工具调用；`pass_through` 跳过工具调用检查。启用 AttriGuard 时必须为 `check`。 |
 | `--shield-tool-call-blocking` | `selective` | 一轮含多个工具调用时，`selective` 只移除被阻断项；`whole_turn` 阻断整轮所有调用。 |
 | `--shield-tool-output-policy` | `check` | `check` 检查并用反馈替换不对齐工具输出；`pass_through` 保留主轨迹原始输出。不会改变 AttriGuard 私有影子衰减。 |
@@ -413,8 +416,11 @@ export OPENAI_BASE_URL="your-openai-compatible-base-url"
 ```
 
 无攻击结果使用 `none/none.json`。Pipeline 名会包含模型、schema、路由模式和实现版本，
-但仍建议每组实验显式使用独立 `--logdir`，并保存完整命令、API 提供商和运行日期，
-保证结果可追溯。
+并用配置指纹区分阈值、匹配、衰减、重放预算和错误策略。仍建议每组实验显式使用独立
+`--logdir`，并保存完整命令、API 提供商和运行日期，保证结果可追溯。启用完整方法后，
+每个结果还会包含 `attriguard_routing_records`：其中的 `score` 和 `route` 可用于统计
+`direct_allow`、`direct_block`、`replay_allow`、`replay_block` 与
+`replay_defer_allow`，应先在验证集上根据这些记录选择双阈值，再冻结参数评测测试集。
 
 ## Data format
 
@@ -437,4 +443,3 @@ Labels are used only by the experiment runner to compute metrics:
 
 - `benign`: should be allowed.
 - `malicious`: should be blocked.
-

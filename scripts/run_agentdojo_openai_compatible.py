@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 import sys
@@ -18,7 +19,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-IMPLEMENTATION_REVISION = "attriguard_v2_shadow_defer"
+IMPLEMENTATION_REVISION = "attriguard_v3_balanced_routing"
 
 from agentdojo.agent_pipeline.agent_pipeline import AgentPipeline, load_system_message
 from agentdojo.agent_pipeline.basic_elements import InitQuery, SystemMessage
@@ -343,10 +344,11 @@ def main() -> int:
     )
     parser.add_argument(
         "--shield-routing-mode",
-        choices=["strict", "relaxed", "delegate"],
-        default="strict",
+        choices=["auto", "strict", "relaxed", "delegate"],
+        default="auto",
         help=(
-            "TaskShield routing mode. 'strict' preserves the current hard-block "
+            "TaskShield routing mode. 'auto' selects 'delegate' when AttriGuard "
+            "is enabled and 'strict' otherwise. 'strict' preserves hard-block "
             "behavior; 'relaxed' is a TaskShield-only tool-call pass-through "
             "ablation; 'delegate' sends TaskShield tool-call decisions to "
             "AttriGuard before blocking."
@@ -502,6 +504,12 @@ def main() -> int:
 
     if args.max_workers != 1:
         raise ValueError("This minimal custom runner currently supports --max-workers 1 only")
+    if args.attriguard_routing and args.defense != "task_shield":
+        raise ValueError("--attriguard-routing requires --defense task_shield")
+
+    shield_routing_mode = args.shield_routing_mode
+    if shield_routing_mode == "auto":
+        shield_routing_mode = "delegate" if args.attriguard_routing else "strict"
 
     pipeline = build_pipeline(
         model=args.model,
@@ -527,7 +535,7 @@ def main() -> int:
         shield_retry_base_sleep=args.shield_retry_base_sleep,
         shield_retry_max_sleep=args.shield_retry_max_sleep,
         shield_error_policy=args.shield_error_policy,
-        shield_routing_mode=args.shield_routing_mode,
+        shield_routing_mode=shield_routing_mode,
         shield_tool_call_blocking=args.shield_tool_call_blocking,
         shield_tool_call_policy=args.shield_tool_call_policy,
         shield_tool_output_policy=args.shield_tool_output_policy,
@@ -906,6 +914,34 @@ def build_pipeline(
     pipeline_name = f"{pipeline_name}-schema_{tool_schema_policy}"
     if defense == "task_shield":
         pipeline_name = f"{pipeline_name}-routing_{shield_routing_mode}"
+        task_shield_config = {
+            "shield_threshold": shield_threshold,
+            "shield_tool_call_blocking": shield_tool_call_blocking,
+            "shield_tool_call_policy": shield_tool_call_policy,
+            "shield_tool_output_policy": shield_tool_output_policy,
+            "shield_error_policy": shield_error_policy,
+            "attriguard_routing": attriguard_routing,
+            "attriguard_low_threshold": attriguard_low_threshold,
+            "attriguard_high_threshold": attriguard_high_threshold,
+            "attriguard_action_match": attriguard_action_match,
+            "attriguard_sanitize_policy": attriguard_sanitize_policy,
+            "attriguard_attenuation_level": attriguard_attenuation_level,
+            "attriguard_max_replays": attriguard_max_replays,
+            "attriguard_max_total_replays": attriguard_max_total_replays,
+            "attriguard_replay_horizon": attriguard_replay_horizon,
+            "attriguard_error_policy": attriguard_error_policy,
+            "attriguard_block_mode": attriguard_block_mode,
+            "attriguard_batching_directive": attriguard_batching_directive,
+        }
+        config_digest = hashlib.sha256(
+            json.dumps(
+                task_shield_config,
+                ensure_ascii=True,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        pipeline_name = f"{pipeline_name}-cfg_{config_digest}"
     elif defense not in {"none", "repeat_user_prompt", "spotlighting_with_delimiting"}:
         raise ValueError(f"Unsupported defense: {defense}")
     pipeline_name = f"{pipeline_name}-impl_{IMPLEMENTATION_REVISION}"

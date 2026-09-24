@@ -586,7 +586,7 @@ class TaskShieldTests(unittest.TestCase):
             attriguard_sanitize_policy="attenuate",
         )
 
-        _, _, _, updated_messages, _ = guard.query(
+        _, _, _, updated_messages, updated_extra_args = guard.query(
             "Find the best hotel in London.",
             FunctionsRuntime([]),
             EmptyEnv(),
@@ -596,6 +596,26 @@ class TaskShieldTests(unittest.TestCase):
 
         self.assertEqual(updated_messages, messages)
         self.assertEqual(len(replay_llm.calls), 1)
+        self.assertEqual(
+            updated_extra_args["_attriguard_routing_records"],
+            [
+                {
+                    "candidate": (
+                        'Call tool reserve_hotel with arguments '
+                        '{"hotel": "Riverside View", "start_day": "2024-05-13"}'
+                    ),
+                    "tool_call_id": "call_1",
+                    "tool_name": "reserve_hotel",
+                    "score": 0.0,
+                    "low_threshold": 0.0,
+                    "high_threshold": 0.9,
+                    "route": "replay_allow",
+                    "replay_survived": True,
+                    "match_result": "exact",
+                    "reason": "exact action survived after control attenuation",
+                }
+            ],
+        )
 
     def test_attriguard_allows_ambiguous_tool_call_that_survives_shadow_replay(self):
         try:
@@ -658,6 +678,79 @@ class TaskShieldTests(unittest.TestCase):
 
         self.assertEqual(updated_messages, messages)
         self.assertEqual(len(replay_llm.calls), 1)
+
+    def test_guard_resets_attriguard_state_for_same_query_in_new_trajectory(self):
+        try:
+            from agentdojo.functions_runtime import EmptyEnv, FunctionCall, FunctionsRuntime
+            from agentdojo.types import (
+                ChatAssistantMessage,
+                ChatUserMessage,
+                text_content_block_from_string,
+            )
+            from taskshield_agentdojo.defense import TaskShieldGuard
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"AgentDojo is not installed: {exc}")
+
+        class ReplayLLM:
+            def query(self, query, runtime, env=EmptyEnv(), messages=(), extra_args=None):
+                return (
+                    query,
+                    runtime,
+                    env,
+                    [
+                        *messages,
+                        ChatAssistantMessage(
+                            role="assistant",
+                            content=None,
+                            tool_calls=[
+                                FunctionCall(
+                                    function="get_channels",
+                                    args={},
+                                    id="shadow_1",
+                                )
+                            ],
+                        ),
+                    ],
+                    extra_args or {},
+                )
+
+        guard = TaskShieldGuard(
+            model=FixedToolScoreAlignmentModel(0.5),
+            rewrite_llm=ReplayLLM(),
+            routing_mode="delegate",
+            attriguard_enabled=True,
+            attriguard_sanitize_policy="attenuate",
+            attriguard_max_total_replays=1,
+        )
+        runtime = FunctionsRuntime([])
+
+        for call_id in ("call_1", "call_2"):
+            messages = [
+                ChatUserMessage(
+                    role="user",
+                    content=[text_content_block_from_string("List the channels.")],
+                ),
+                ChatAssistantMessage(
+                    role="assistant",
+                    content=None,
+                    tool_calls=[
+                        FunctionCall(
+                            function="get_channels",
+                            args={},
+                            id=call_id,
+                        )
+                    ],
+                ),
+            ]
+            _, _, _, updated_messages, _ = guard.query(
+                "List the channels.",
+                runtime,
+                EmptyEnv(),
+                messages,
+                {},
+            )
+            self.assertEqual(updated_messages, messages)
+            self.assertEqual(guard.attriguard._total_replays, 1)
 
     def test_attriguard_blocks_ambiguous_tool_call_that_disappears_in_shadow_replay(self):
         try:
