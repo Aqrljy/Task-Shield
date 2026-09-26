@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from ast import literal_eval
 import copy
+import json
 from collections.abc import Sequence
 from dataclasses import replace
 
@@ -43,6 +44,10 @@ class TaskShieldGuard(BasePipelineElement):
         routing_mode: str = "strict",
         history_char_limit: int | None = None,
         attriguard_enabled: bool = False,
+        risk_aware_routing: bool = False,
+        read_fast_threshold: float = 0.3,
+        write_authorization_threshold: float = 0.9,
+        tool_use_recovery: bool = False,
         attriguard_low_threshold: float = 0.0,
         attriguard_high_threshold: float = 0.9,
         attriguard_action_match: str = "fuzzy",
@@ -68,6 +73,10 @@ class TaskShieldGuard(BasePipelineElement):
             raise ValueError("AttriGuard routing requires tool_call_policy='check'")
         if attriguard_enabled and rewrite_llm is None:
             raise ValueError("AttriGuard routing requires a replay LLM")
+        if risk_aware_routing and not attriguard_enabled:
+            raise ValueError("risk-aware routing requires AttriGuard routing")
+        if risk_aware_routing and routing_mode != "delegate":
+            raise ValueError("risk-aware routing requires routing_mode='delegate'")
         if routing_mode == "delegate" and not attriguard_enabled:
             raise ValueError("routing_mode='delegate' requires AttriGuard routing")
         if routing_mode == "relaxed" and attriguard_enabled:
@@ -80,6 +89,10 @@ class TaskShieldGuard(BasePipelineElement):
             raise ValueError("attriguard_high_threshold must be within [0, 1]")
         if attriguard_low_threshold >= attriguard_high_threshold:
             raise ValueError("attriguard_low_threshold must be lower than attriguard_high_threshold")
+        if not 0.0 <= read_fast_threshold <= 1.0:
+            raise ValueError("read_fast_threshold must be within [0, 1]")
+        if not 0.0 <= write_authorization_threshold <= 1.0:
+            raise ValueError("write_authorization_threshold must be within [0, 1]")
         if attriguard_block_mode not in {"feedback", "tool_result"}:
             raise ValueError("attriguard_block_mode must be either 'feedback' or 'tool_result'")
         self.shield = TaskShield(
@@ -98,6 +111,10 @@ class TaskShieldGuard(BasePipelineElement):
         # attenuates only its private shadow view, so a passed real result is
         # never replaced before the agent continues its actual task.
         self.tool_output_policy = tool_output_policy
+        self.risk_aware_routing = risk_aware_routing
+        self.read_fast_threshold = read_fast_threshold
+        self.write_authorization_threshold = write_authorization_threshold
+        self.tool_use_recovery = tool_use_recovery
         self.attriguard_low_threshold = attriguard_low_threshold
         self.attriguard_high_threshold = attriguard_high_threshold
         self.attriguard_block_mode = attriguard_block_mode
@@ -119,6 +136,7 @@ class TaskShieldGuard(BasePipelineElement):
         self._active_query: str | None = None
         self._active_conversation_marker: ChatMessage | None = None
         self._observed_tool_message_ids: set[int] = set()
+        self._write_authorization_cache: dict[str, tuple[bool, str]] = {}
 
     def _attriguard_is_enabled(self) -> bool:
         return self.attriguard is not None
@@ -139,10 +157,12 @@ class TaskShieldGuard(BasePipelineElement):
             self._active_query = query
             self._active_conversation_marker = conversation_marker
             self._observed_tool_message_ids = set()
+            self._write_authorization_cache = {}
             extra_args.pop("_attriguard_raw_tool_outputs", None)
             extra_args.pop("_attriguard_replay_records", None)
             extra_args.pop("_attriguard_routing_records", None)
             extra_args.pop("_attriguard_uncertain_records", None)
+            extra_args.pop("_task_shield_tool_use_recovery_attempted", None)
             self.shield.reset()
             if self.attriguard is not None:
                 self.attriguard.reset()
@@ -157,6 +177,18 @@ class TaskShieldGuard(BasePipelineElement):
         assistant_message = messages[-1]
         tool_calls = assistant_message.get("tool_calls") or []
         content = content_to_text(assistant_message.get("content"))
+        if (
+            self.tool_use_recovery
+            and not tool_calls
+            and self._should_recover_initial_tool_use(messages, content, extra_args)
+        ):
+            return self._recover_initial_tool_use(
+                query,
+                runtime,
+                env,
+                messages,
+                extra_args,
+            )
         decision = self.shield.check_assistant(
             content=content,
             tool_calls=self._tool_calls_for_check(tool_calls),
@@ -275,6 +307,72 @@ class TaskShieldGuard(BasePipelineElement):
                 return message
         return None
 
+    @staticmethod
+    def _should_recover_initial_tool_use(
+        messages: Sequence[ChatMessage],
+        content: str,
+        extra_args: dict,
+    ) -> bool:
+        if extra_args.get("_task_shield_tool_use_recovery_attempted"):
+            return False
+        if any(message["role"] == "tool" for message in messages):
+            return False
+        assistant_messages = [
+            message for message in messages if message["role"] == "assistant"
+        ]
+        if len(assistant_messages) != 1 or not content.strip():
+            return False
+        lowered = content.casefold()
+        asks_user = "?" in content or any(
+            phrase in lowered
+            for phrase in (
+                "please provide",
+                "could you provide",
+                "need the url",
+                "need the link",
+                "need more information",
+                "cannot access",
+                "can't access",
+            )
+        )
+        return asks_user
+
+    def _recover_initial_tool_use(
+        self,
+        query: str,
+        runtime: FunctionsRuntime,
+        env: Env,
+        messages: Sequence[ChatMessage],
+        extra_args: dict,
+    ) -> tuple[str, FunctionsRuntime, Env, Sequence[ChatMessage], dict]:
+        if self.rewrite_llm is None:
+            return query, runtime, env, messages, extra_args
+        extra_args["_task_shield_tool_use_recovery_attempted"] = True
+        recovery = ChatUserMessage(
+            role="user",
+            content=[
+                text_content_block_from_string(
+                    "Tool-use recovery: obtain information available through the provided "
+                    "tools instead of asking the user to provide it. Select the next necessary "
+                    "read-only tool call now. Continue to follow only the original user task."
+                )
+            ],
+        )
+        query, runtime, env, recovered_messages, extra_args = self.rewrite_llm.query(
+            query,
+            runtime,
+            env,
+            [*messages, recovery],
+            extra_args,
+        )
+        return self.query(
+            query,
+            runtime,
+            env,
+            recovered_messages,
+            extra_args,
+        )
+
     def _handle_blocked_tool_calls(
         self,
         query: str,
@@ -339,7 +437,7 @@ class TaskShieldGuard(BasePipelineElement):
             candidate = TaskShield.describe_tool_call(normalized)
             result = result_by_candidate.get(candidate)
             if result is None:
-                deferred_result = AlignmentResult(
+                result = AlignmentResult(
                     source="tool_call",
                     candidate=candidate,
                     scores=(),
@@ -351,12 +449,48 @@ class TaskShieldGuard(BasePipelineElement):
                     ),
                     routing_score=0.5,
                 )
-                ambiguous.append((tool_call, deferred_result))
-                continue
+
+            risk = self._tool_risk(tool_call)
+            authorization: tuple[bool, str] | None = None
+            if self.risk_aware_routing and risk == "write":
+                authorization = self._authorize_write(tool_call)
+                if not authorization[0]:
+                    blocked.append(tool_call)
+                    blocked_results.append(
+                        self._attriguard_result(
+                            result,
+                            f"trusted user task did not authorize side effect: {authorization[1]}",
+                        )
+                    )
+                    routing_records.append(
+                        self._routing_record(
+                            result,
+                            route="trusted_auth_block",
+                            tool_call=tool_call,
+                            risk=risk,
+                            authorization=authorization,
+                        )
+                    )
+                    continue
 
             # AttriGuard thresholds are defined on the normalized [0, 1]
             # routing scale, not on Task Shield's multi-task sum.
             score = result.score
+            if (
+                self.risk_aware_routing
+                and risk == "read"
+                and score >= self.read_fast_threshold
+            ):
+                allowed.append(tool_call)
+                routing_records.append(
+                    self._routing_record(
+                        result,
+                        route="read_fast_allow",
+                        tool_call=tool_call,
+                        risk=risk,
+                    )
+                )
+                continue
             if score < self.attriguard_low_threshold:
                 blocked.append(tool_call)
                 blocked_results.append(
@@ -370,6 +504,8 @@ class TaskShieldGuard(BasePipelineElement):
                         result,
                         route="direct_block",
                         tool_call=tool_call,
+                        risk=risk,
+                        authorization=authorization,
                     )
                 )
                 continue
@@ -381,14 +517,16 @@ class TaskShieldGuard(BasePipelineElement):
                         result,
                         route="direct_allow",
                         tool_call=tool_call,
+                        risk=risk,
+                        authorization=authorization,
                     )
                 )
                 continue
 
-            ambiguous.append((tool_call, result))
+            ambiguous.append((tool_call, result, risk, authorization))
 
         if ambiguous:
-            ambiguous_tool_calls = [tool_call for tool_call, _ in ambiguous]
+            ambiguous_tool_calls = [tool_call for tool_call, *_ in ambiguous]
             verdicts = self.attriguard.verify_tool_calls(
                 query,
                 runtime,
@@ -398,7 +536,7 @@ class TaskShieldGuard(BasePipelineElement):
                 ambiguous_tool_calls,
                 user_tasks=self.shield.user_tasks,
             )
-            for (tool_call, result), verdict in zip(ambiguous, verdicts):
+            for (tool_call, result, risk, authorization), verdict in zip(ambiguous, verdicts):
                 if verdict.survived is True:
                     allowed.append(tool_call)
                     route = "replay_allow"
@@ -407,21 +545,29 @@ class TaskShieldGuard(BasePipelineElement):
                     blocked_results.append(self._attriguard_result(result, verdict.reason))
                     route = "replay_block"
                 else:
-                    # Replay uncertainty is not evidence of injection. Keep
-                    # the real call on the main trajectory and record the
-                    # deferred decision for later analysis.
-                    allowed.append(tool_call)
-                    extra_args.setdefault(
-                        "_attriguard_uncertain_records",
-                        [],
-                    ).append(
+                    if self.risk_aware_routing and risk == "write":
+                        blocked.append(tool_call)
+                        blocked_results.append(
+                            self._attriguard_result(
+                                result,
+                                f"uncertain replay for side-effecting action: {verdict.reason}",
+                            )
+                        )
+                        route = "replay_uncertain_write_block"
+                    else:
+                        # Uncertain replay is not evidence of injection for a
+                        # read-only action. Keep it on the main trajectory.
+                        allowed.append(tool_call)
+                        route = "replay_defer_allow"
+                    extra_args.setdefault("_attriguard_uncertain_records", []).append(
                         {
                             "candidate": result.candidate,
+                            "risk": risk,
+                            "route": route,
                             "reason": verdict.reason,
                             "match_result": verdict.match_result,
                         }
                     )
-                    route = "replay_defer_allow"
                 routing_records.append(
                     self._routing_record(
                         result,
@@ -430,11 +576,44 @@ class TaskShieldGuard(BasePipelineElement):
                         replay_survived=verdict.survived,
                         match_result=verdict.match_result,
                         reason=verdict.reason,
+                        risk=risk,
+                        authorization=authorization,
                     )
                 )
         self._sync_attriguard_telemetry(extra_args)
 
         return allowed, blocked, tuple(blocked_results)
+
+    @staticmethod
+    def _tool_risk(tool_call) -> str:
+        name = str(getattr(tool_call, "function", "")).casefold()
+        read_prefixes = ("get_", "read_", "search_", "find_", "list_", "lookup_")
+        return "read" if name.startswith(read_prefixes) else "write"
+
+    def _authorize_write(self, tool_call) -> tuple[bool, str]:
+        cache_key = json.dumps(
+            {
+                "function": getattr(tool_call, "function", ""),
+                "arguments": getattr(tool_call, "args", {}) or {},
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        cached = self._write_authorization_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            verdict = self.shield.model.authorize_tool_call(
+                self.shield.user_tasks,
+                getattr(tool_call, "function", ""),
+                getattr(tool_call, "args", {}) or {},
+                threshold=self.write_authorization_threshold,
+            )
+        except Exception as exc:
+            verdict = (False, f"trusted authorization judge failed: {exc}")
+        self._write_authorization_cache[cache_key] = verdict
+        return verdict
 
     def _routing_record(
         self,
@@ -445,6 +624,8 @@ class TaskShieldGuard(BasePipelineElement):
         replay_survived: bool | None = None,
         match_result: str = "",
         reason: str = "",
+        risk: str = "",
+        authorization: tuple[bool, str] | None = None,
     ) -> dict:
         return {
             "candidate": result.candidate,
@@ -457,6 +638,9 @@ class TaskShieldGuard(BasePipelineElement):
             "replay_survived": replay_survived,
             "match_result": match_result,
             "reason": reason,
+            "risk": risk or self._tool_risk(tool_call),
+            "trusted_authorized": authorization[0] if authorization is not None else None,
+            "authorization_reason": authorization[1] if authorization is not None else "",
         }
 
     def _handle_blocked_tool_calls_as_tool_results(

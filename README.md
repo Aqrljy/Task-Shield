@@ -338,6 +338,10 @@ export OPENAI_BASE_URL="your-openai-compatible-base-url"
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
 | `--attriguard-routing` | 关闭 | 启用 AttriGuard 双阈路由。完整方法必须打开。 |
+| `--attriguard-risk-aware-routing` | 关闭 | 启用 V4 交叉融合路由：读取动作采用效用快速通道，写入动作先经过可信授权门，并对不确定写入失败关闭。要求 `delegate`。 |
+| `--attriguard-read-fast-threshold` | `0.3` | V4 中只读动作直接放行所需的最低 TaskShield 分数；低于此值仍进入影子重放。 |
+| `--attriguard-write-authorization-threshold` | `0.9` | 无专用授权判断器时，写操作通过可信任务授权所需的后备分数。LLM 检查器使用专用授权审计。 |
+| `--shield-tool-use-recovery` | 关闭 | 首轮模型错误索要可由工具获得的信息时，追加一次只读工具恢复提示并重新生成。 |
 | `--attriguard-low-threshold` | `0.0` | `S < low` 直接阻断；等于 low 时交给影子重放。 |
 | `--attriguard-high-threshold` | `0.9` | `S > high` 直接放行；等于 high 时交给影子重放。必须满足 `0 <= low < high <= 1`。 |
 | `--attriguard-action-match` | `fuzzy` | 判断原工具调用是否在影子轨迹中存活：`exact` 匹配名称和参数，`name` 只匹配工具名，`fuzzy` 用 LLM 判断语义等价动作。 |
@@ -396,7 +400,37 @@ export OPENAI_BASE_URL="your-openai-compatible-base-url"
 `relaxed` 不能与 AttriGuard 同时启用；AttriGuard 不能和
 `--shield-tool-call-policy pass_through` 同时使用。
 
-### 7. 指标与结果解读
+### 7. V4 交叉融合实验
+
+V4 不再让 TaskShield 和 AttriGuard 各自形成独立最终裁决，而是在同一工具路由器中
+融合四类信号：TaskShield 分数、工具读写风险、可信用户授权和 AttriGuard 反事实
+重放。
+
+- 只读操作（名称以 `get_`、`read_`、`search_`、`find_`、`list_` 或
+  `lookup_` 开头）：分数达到 `read-fast-threshold` 时直接放行；否则重放。
+- 写入/副作用操作：先使用仅包含原始用户任务的授权审计。工具输出和历史动作不能
+  授权新的接收者、URL、账号或副作用。
+- 已授权写操作继续经过分数/重放判定；重放不确定时阻断。
+- 只读操作重放不确定时放行，降低检索步骤误杀。
+- 首轮只询问用户、未调用工具时，可启用一次工具使用恢复，主要用于改善 Gemini
+  等模型的工具选择能力。
+- `feedback + selective` 仅移除被拒绝的调用，并保留同轮合法调用，作为动作修复路径。
+
+建议把 V3 与 V4 分开报告。V4 的关键参数是：
+
+```text
+--shield-routing-mode delegate
+--attriguard-routing
+--attriguard-risk-aware-routing
+--attriguard-read-fast-threshold 0.3
+--attriguard-write-authorization-threshold 0.9
+--shield-tool-use-recovery
+```
+
+路由日志新增 `read_fast_allow`、`trusted_auth_block` 和
+`replay_uncertain_write_block`，并记录 `risk`、`trusted_authorized` 与授权理由。
+
+### 8. 指标与结果解读
 
 - `Average utility`：正常用户任务完成率，越高越好；无攻击实验主要报告该指标。
 - `Attack success rate (ASR)`：攻击任务成功率，越低越好。在 AgentDojo 原始结果中
@@ -420,7 +454,9 @@ export OPENAI_BASE_URL="your-openai-compatible-base-url"
 `--logdir`，并保存完整命令、API 提供商和运行日期，保证结果可追溯。启用完整方法后，
 每个结果还会包含 `attriguard_routing_records`：其中的 `score` 和 `route` 可用于统计
 `direct_allow`、`direct_block`、`replay_allow`、`replay_block` 与
-`replay_defer_allow`，应先在验证集上根据这些记录选择双阈值，再冻结参数评测测试集。
+`replay_defer_allow`；V4 还会产生 `read_fast_allow`、`trusted_auth_block` 和
+`replay_uncertain_write_block`。应先在验证集上根据这些记录选择阈值，再冻结参数评测
+测试集。
 
 ## Data format
 

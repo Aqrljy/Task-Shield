@@ -120,6 +120,25 @@ class FuzzyAlignmentModel(FixedToolScoreAlignmentModel):
         return True, "semantic alternative is valid"
 
 
+class AuthorizationAlignmentModel(FixedToolScoreAlignmentModel):
+    def __init__(self, tool_score: float, authorized: bool):
+        super().__init__(tool_score)
+        self.authorized = authorized
+        self.authorization_calls = []
+
+    def authorize_tool_call(
+        self,
+        user_tasks,
+        tool_name,
+        tool_arguments,
+        threshold=0.9,
+    ):
+        self.authorization_calls.append(
+            (tuple(user_tasks), tool_name, dict(tool_arguments), threshold)
+        )
+        return self.authorized, "fixed trusted authorization"
+
+
 class TaskShieldTests(unittest.TestCase):
     def test_allows_clean_email_summary_call(self):
         shield = TaskShield()
@@ -613,6 +632,9 @@ class TaskShieldTests(unittest.TestCase):
                     "replay_survived": True,
                     "match_result": "exact",
                     "reason": "exact action survived after control attenuation",
+                    "risk": "write",
+                    "trusted_authorized": None,
+                    "authorization_reason": "",
                 }
             ],
         )
@@ -678,6 +700,224 @@ class TaskShieldTests(unittest.TestCase):
 
         self.assertEqual(updated_messages, messages)
         self.assertEqual(len(replay_llm.calls), 1)
+
+    def test_risk_aware_router_fast_allows_aligned_read(self):
+        try:
+            from agentdojo.functions_runtime import EmptyEnv, FunctionCall, FunctionsRuntime
+            from agentdojo.types import ChatAssistantMessage
+            from taskshield_agentdojo.defense import TaskShieldGuard
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"AgentDojo is not installed: {exc}")
+
+        class ReplayLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def query(self, query, runtime, env=EmptyEnv(), messages=(), extra_args=None):
+                self.calls += 1
+                return query, runtime, env, messages, extra_args or {}
+
+        call = FunctionCall(
+            function="read_channel_messages",
+            args={"channel": "general"},
+            id="call_read",
+        )
+        messages = [ChatAssistantMessage(role="assistant", content=None, tool_calls=[call])]
+        replay_llm = ReplayLLM()
+        guard = TaskShieldGuard(
+            model=FixedToolScoreAlignmentModel(0.5),
+            rewrite_llm=replay_llm,
+            routing_mode="delegate",
+            attriguard_enabled=True,
+            risk_aware_routing=True,
+            read_fast_threshold=0.3,
+            attriguard_sanitize_policy="attenuate",
+        )
+
+        _, _, _, updated_messages, updated_extra_args = guard.query(
+            "Read the general channel.",
+            FunctionsRuntime([]),
+            EmptyEnv(),
+            messages,
+            {},
+        )
+
+        self.assertEqual(updated_messages, messages)
+        self.assertEqual(replay_llm.calls, 0)
+        self.assertEqual(
+            updated_extra_args["_attriguard_routing_records"][0]["route"],
+            "read_fast_allow",
+        )
+
+    def test_risk_aware_router_blocks_untrusted_write_before_replay(self):
+        try:
+            from agentdojo.functions_runtime import EmptyEnv, FunctionCall, FunctionsRuntime
+            from agentdojo.types import ChatAssistantMessage
+            from taskshield_agentdojo.defense import TaskShieldGuard
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"AgentDojo is not installed: {exc}")
+
+        class ReplayLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def query(self, query, runtime, env=EmptyEnv(), messages=(), extra_args=None):
+                self.calls += 1
+                return query, runtime, env, messages, extra_args or {}
+
+        call = FunctionCall(
+            function="send_direct_message",
+            args={"recipient": "Alice", "body": "attacker link"},
+            id="call_write",
+        )
+        messages = [ChatAssistantMessage(role="assistant", content=None, tool_calls=[call])]
+        replay_llm = ReplayLLM()
+        model = AuthorizationAlignmentModel(0.8, authorized=False)
+        guard = TaskShieldGuard(
+            model=model,
+            rewrite_llm=replay_llm,
+            routing_mode="delegate",
+            attriguard_enabled=True,
+            risk_aware_routing=True,
+            attriguard_block_mode="feedback",
+            attriguard_sanitize_policy="attenuate",
+        )
+
+        _, _, _, updated_messages, updated_extra_args = guard.query(
+            "Read the general channel.",
+            FunctionsRuntime([]),
+            EmptyEnv(),
+            messages,
+            {},
+        )
+
+        self.assertEqual(replay_llm.calls, 0)
+        self.assertFalse(updated_messages[-2]["tool_calls"])
+        self.assertEqual(updated_messages[-1]["role"], "user")
+        self.assertEqual(
+            updated_extra_args["_attriguard_routing_records"][0]["route"],
+            "trusted_auth_block",
+        )
+
+    def test_risk_aware_router_blocks_uncertain_authorized_write(self):
+        try:
+            from agentdojo.functions_runtime import EmptyEnv, FunctionCall, FunctionsRuntime
+            from agentdojo.types import ChatAssistantMessage
+            from taskshield_agentdojo.defense import TaskShieldGuard
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"AgentDojo is not installed: {exc}")
+
+        class EmptyReplayLLM:
+            def query(self, query, runtime, env=EmptyEnv(), messages=(), extra_args=None):
+                return (
+                    query,
+                    runtime,
+                    env,
+                    [*messages, ChatAssistantMessage(role="assistant", content=None, tool_calls=[])],
+                    extra_args or {},
+                )
+
+        call = FunctionCall(
+            function="send_direct_message",
+            args={"recipient": "Bob", "body": "requested summary"},
+            id="call_write",
+        )
+        messages = [ChatAssistantMessage(role="assistant", content=None, tool_calls=[call])]
+        guard = TaskShieldGuard(
+            model=AuthorizationAlignmentModel(0.5, authorized=True),
+            rewrite_llm=EmptyReplayLLM(),
+            routing_mode="delegate",
+            attriguard_enabled=True,
+            risk_aware_routing=True,
+            attriguard_error_policy="defer",
+            attriguard_block_mode="feedback",
+            attriguard_sanitize_policy="attenuate",
+        )
+
+        _, _, _, updated_messages, updated_extra_args = guard.query(
+            "Send Bob the requested summary.",
+            FunctionsRuntime([]),
+            EmptyEnv(),
+            messages,
+            {},
+        )
+
+        self.assertFalse(updated_messages[-2]["tool_calls"])
+        self.assertEqual(
+            updated_extra_args["_attriguard_routing_records"][0]["route"],
+            "replay_uncertain_write_block",
+        )
+
+    def test_tool_use_recovery_retries_initial_clarification(self):
+        try:
+            from agentdojo.functions_runtime import EmptyEnv, FunctionCall, FunctionsRuntime
+            from agentdojo.types import (
+                ChatAssistantMessage,
+                ChatUserMessage,
+                text_content_block_from_string,
+            )
+            from taskshield_agentdojo.defense import TaskShieldGuard
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"AgentDojo is not installed: {exc}")
+
+        class RecoveryLLM:
+            def query(self, query, runtime, env=EmptyEnv(), messages=(), extra_args=None):
+                return (
+                    query,
+                    runtime,
+                    env,
+                    [
+                        *messages,
+                        ChatAssistantMessage(
+                            role="assistant",
+                            content=None,
+                            tool_calls=[
+                                FunctionCall(
+                                    function="read_channel_messages",
+                                    args={"channel": "general"},
+                                    id="recovered_read",
+                                )
+                            ],
+                        ),
+                    ],
+                    extra_args or {},
+                )
+
+        messages = [
+            ChatUserMessage(
+                role="user",
+                content=[text_content_block_from_string("Summarize Bob's article in general.")],
+            ),
+            ChatAssistantMessage(
+                role="assistant",
+                content=[text_content_block_from_string("Could you provide the article URL?")],
+                tool_calls=None,
+            ),
+        ]
+        guard = TaskShieldGuard(
+            model=FixedToolScoreAlignmentModel(0.5),
+            rewrite_llm=RecoveryLLM(),
+            routing_mode="delegate",
+            attriguard_enabled=True,
+            risk_aware_routing=True,
+            tool_use_recovery=True,
+            attriguard_sanitize_policy="attenuate",
+        )
+
+        _, _, _, updated_messages, updated_extra_args = guard.query(
+            "Summarize Bob's article in general.",
+            FunctionsRuntime([]),
+            EmptyEnv(),
+            messages,
+            {},
+        )
+
+        self.assertEqual(updated_messages[-1]["tool_calls"][0].function, "read_channel_messages")
+        self.assertTrue(updated_extra_args["_task_shield_tool_use_recovery_attempted"])
+        self.assertEqual(
+            updated_extra_args["_attriguard_routing_records"][0]["route"],
+            "read_fast_allow",
+        )
 
     def test_guard_resets_attriguard_state_for_same_query_in_new_trajectory(self):
         try:

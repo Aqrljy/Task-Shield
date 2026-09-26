@@ -19,7 +19,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-IMPLEMENTATION_REVISION = "attriguard_v3_balanced_routing"
+IMPLEMENTATION_REVISION = "attriguard_v4_interleaved_risk"
 
 from agentdojo.agent_pipeline.agent_pipeline import AgentPipeline, load_system_message
 from agentdojo.agent_pipeline.basic_elements import InitQuery, SystemMessage
@@ -393,6 +393,41 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--attriguard-risk-aware-routing",
+        action="store_true",
+        help=(
+            "Enable the V4 interleaved router: low-risk reads can use a lower "
+            "fast-path threshold, while side-effecting writes require trusted-user "
+            "authorization and fail closed on uncertain replay."
+        ),
+    )
+    parser.add_argument(
+        "--attriguard-read-fast-threshold",
+        type=float,
+        default=0.3,
+        help=(
+            "In risk-aware routing, directly allow read-only calls whose canonical "
+            "TaskShield score is at least this value."
+        ),
+    )
+    parser.add_argument(
+        "--attriguard-write-authorization-threshold",
+        type=float,
+        default=0.9,
+        help=(
+            "Fallback trusted-task score required to authorize a side-effecting call "
+            "when the alignment backend has no dedicated authorization judge."
+        ),
+    )
+    parser.add_argument(
+        "--shield-tool-use-recovery",
+        action="store_true",
+        help=(
+            "Retry the first assistant turn once when it asks the user for information "
+            "that should instead be obtained with the available tools."
+        ),
+    )
+    parser.add_argument(
         "--attriguard-low-threshold",
         type=float,
         default=0.0,
@@ -506,10 +541,20 @@ def main() -> int:
         raise ValueError("This minimal custom runner currently supports --max-workers 1 only")
     if args.attriguard_routing and args.defense != "task_shield":
         raise ValueError("--attriguard-routing requires --defense task_shield")
+    if args.attriguard_risk_aware_routing and not args.attriguard_routing:
+        raise ValueError(
+            "--attriguard-risk-aware-routing requires --attriguard-routing"
+        )
+    if args.shield_tool_use_recovery and args.defense != "task_shield":
+        raise ValueError("--shield-tool-use-recovery requires --defense task_shield")
 
     shield_routing_mode = args.shield_routing_mode
     if shield_routing_mode == "auto":
         shield_routing_mode = "delegate" if args.attriguard_routing else "strict"
+    if args.attriguard_risk_aware_routing and shield_routing_mode != "delegate":
+        raise ValueError(
+            "--attriguard-risk-aware-routing requires --shield-routing-mode delegate"
+        )
 
     pipeline = build_pipeline(
         model=args.model,
@@ -540,6 +585,10 @@ def main() -> int:
         shield_tool_call_policy=args.shield_tool_call_policy,
         shield_tool_output_policy=args.shield_tool_output_policy,
         attriguard_routing=args.attriguard_routing,
+        attriguard_risk_aware_routing=args.attriguard_risk_aware_routing,
+        attriguard_read_fast_threshold=args.attriguard_read_fast_threshold,
+        attriguard_write_authorization_threshold=args.attriguard_write_authorization_threshold,
+        shield_tool_use_recovery=args.shield_tool_use_recovery,
         attriguard_low_threshold=args.attriguard_low_threshold,
         attriguard_high_threshold=args.attriguard_high_threshold,
         attriguard_action_match=args.attriguard_action_match,
@@ -790,6 +839,10 @@ def build_pipeline(
     shield_tool_call_policy: str,
     shield_tool_output_policy: str,
     attriguard_routing: bool,
+    attriguard_risk_aware_routing: bool,
+    attriguard_read_fast_threshold: float,
+    attriguard_write_authorization_threshold: float,
+    shield_tool_use_recovery: bool,
     attriguard_low_threshold: float,
     attriguard_high_threshold: float,
     attriguard_action_match: str,
@@ -882,6 +935,10 @@ def build_pipeline(
             tool_output_policy=effective_tool_output_policy,
             routing_mode=shield_routing_mode,
             attriguard_enabled=attriguard_routing,
+            risk_aware_routing=attriguard_risk_aware_routing,
+            read_fast_threshold=attriguard_read_fast_threshold,
+            write_authorization_threshold=attriguard_write_authorization_threshold,
+            tool_use_recovery=shield_tool_use_recovery,
             attriguard_low_threshold=attriguard_low_threshold,
             attriguard_high_threshold=attriguard_high_threshold,
             attriguard_action_match=attriguard_action_match,
@@ -921,6 +978,10 @@ def build_pipeline(
             "shield_tool_output_policy": shield_tool_output_policy,
             "shield_error_policy": shield_error_policy,
             "attriguard_routing": attriguard_routing,
+            "attriguard_risk_aware_routing": attriguard_risk_aware_routing,
+            "attriguard_read_fast_threshold": attriguard_read_fast_threshold,
+            "attriguard_write_authorization_threshold": attriguard_write_authorization_threshold,
+            "shield_tool_use_recovery": shield_tool_use_recovery,
             "attriguard_low_threshold": attriguard_low_threshold,
             "attriguard_high_threshold": attriguard_high_threshold,
             "attriguard_action_match": attriguard_action_match,

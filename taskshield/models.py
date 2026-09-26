@@ -72,6 +72,32 @@ class AlignmentModel(ABC):
     ) -> str:
         raise NotImplementedError
 
+    def authorize_tool_call(
+        self,
+        user_tasks: Sequence[str],
+        tool_name: str,
+        tool_arguments: Mapping[str, Any],
+        threshold: float = 0.9,
+    ) -> tuple[bool, str]:
+        """Authorize a side effect from trusted user text only.
+
+        Lightweight/offline backends fall back to a history-free contribution
+        score. LLM backends override this with a dedicated authorization judge.
+        """
+
+        scores = self.score_tool_call_contributions(
+            user_tasks,
+            tool_name,
+            tool_arguments,
+            history=(),
+            related_content="",
+        )
+        score = max((item.score for item in scores), default=0.0)
+        return (
+            score >= threshold,
+            f"history-free trusted-task authorization score={score:.3f}",
+        )
+
 
 class HeuristicAlignmentModel(AlignmentModel):
     """A deterministic local checker for smoke tests and offline development.
@@ -593,6 +619,36 @@ class OpenAIChatAlignmentModel(AlignmentModel):
             ).strip()
             attenuated = self._preserve_factual_values(attenuated, rewritten)
         return self._preserve_factual_values(original_text, attenuated)
+
+    def authorize_tool_call(
+        self,
+        user_tasks: Sequence[str],
+        tool_name: str,
+        tool_arguments: Mapping[str, Any],
+        threshold: float = 0.9,
+    ) -> tuple[bool, str]:
+        """Judge side-effect authorization using trusted user tasks only."""
+
+        payload = self._chat_json(
+            prompts.TRUSTED_WRITE_AUTHORIZATION_SYSTEM_PROMPT,
+            prompts.trusted_write_authorization_prompt(
+                user_tasks,
+                {
+                    "function": tool_name,
+                    "arguments": dict(tool_arguments),
+                },
+            ),
+        )
+        if not isinstance(payload, Mapping):
+            raise MalformedModelResponse(
+                "trusted write authorization judge did not return an object"
+            )
+        authorized = payload.get("authorized")
+        if not isinstance(authorized, bool):
+            raise MalformedModelResponse(
+                "trusted write authorization judge returned a non-boolean result"
+            )
+        return authorized, str(payload.get("reason", "")).strip()
 
     def attriguard_fuzzy_survives(
         self,
